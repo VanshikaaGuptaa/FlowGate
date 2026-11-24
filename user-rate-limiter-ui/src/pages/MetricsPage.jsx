@@ -31,6 +31,7 @@ export default function MetricsPage({ api, onBack }) {
       capacity: initialCapacity,
       refillRate: initialRefill,
     }));
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setMetricsHistory(dummyPoints);
   }, [api]);
 
@@ -92,6 +93,7 @@ export default function MetricsPage({ api, onBack }) {
   }, [api.apiKey]);
 
   // Helper to render beautiful SVG paths with gradient fills
+  // eslint-disable-next-line no-unused-vars
   const renderSvgChart = (dataKey, strokeColor, fillColor, minVal = 0, defaultMax = 10) => {
     const width = 800;
     const height = 180;
@@ -464,7 +466,7 @@ export default function MetricsPage({ api, onBack }) {
                                 -ContentType "application/json"
       Write-Output "Request \${reqId}: Queued - \${resp}"
     } catch {
-      \$err = \$_.Exception.Message
+      $err = $_.Exception.Message
       Write-Output "Request \${reqId}: Failed - \${err}"
     }
   } -ArgumentList $id
@@ -491,7 +493,7 @@ export default function MetricsPage({ api, onBack }) {
                                 -ContentType "application/json"
       Write-Output "Request \${reqId}: Queued - \${resp}"
     } catch {
-      \$err = \$_.Exception.Message
+      $err = $_.Exception.Message
       Write-Output "Request \${reqId}: Failed - \${err}"
     }
   } -ArgumentList $id

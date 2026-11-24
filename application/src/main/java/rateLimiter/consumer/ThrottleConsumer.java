@@ -1,26 +1,31 @@
 package rateLimiter.consumer;
 
-import java.time.LocalDateTime;
+import java.time.Duration;
 import java.util.Map;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 
-import org.springframework.http.HttpMethod;
 import rateLimiter.config.RabbitConfig;
 import rateLimiter.dto.ThrottleRequest;
-import rateLimiter.service.rateLimiterService;
+import rateLimiter.service.RateLimiterService;
 
 @Component
 public class ThrottleConsumer {
 
+    private static final Logger log = LoggerFactory.getLogger(ThrottleConsumer.class);
+
     private final WebClient webClient;
-    private final rateLimiterService rateLimiter;
+    private final RateLimiterService rateLimiter;
     private final RedisTemplate<String, Object> redis;
 
-    public ThrottleConsumer(WebClient webClient, rateLimiterService rateLimiter, RedisTemplate<String, Object> redis) {
+    public ThrottleConsumer(WebClient webClient, RateLimiterService rateLimiter, RedisTemplate<String, Object> redis) {
         this.webClient = webClient;
         this.rateLimiter = rateLimiter;
         this.redis = redis;
@@ -30,67 +35,43 @@ public class ThrottleConsumer {
     public void consume(ThrottleRequest msg) {
         try {
             String apiKey = msg.getApiKey();
-            String redisKey = "api_key:" + apiKey;
-
-            Map<Object, Object> config = redis.opsForHash().entries(redisKey);
-            if (config.isEmpty()) {
-                System.err.println("Scaling Error: No config found for API key: " + apiKey);
-                // Decide whether to process or drop. Dropping for now to avoid loops.
+            Map<Object, Object> config = redis.opsForHash().entries("api_key:" + apiKey);
+            if (config.isEmpty() || config.get("capacity") == null || config.get("refillRate") == null) {
+                log.error("No usable config for API key {}; dropping message", apiKey);
                 return;
             }
+            double capacity = Double.parseDouble(config.get("capacity").toString());
+            double refillRate = Double.parseDouble(config.get("refillRate").toString());
 
-            Object capObj = config.get("capacity");
-            Object rateObj = config.get("refillRate");
-
-            if (capObj == null || rateObj == null) {
-                System.err.println("Scaling Error: Missing capacity/refillRate for API key: " + apiKey);
-                
-                return;
-            }
-
-            double capacity = Double.parseDouble(capObj.toString());
-            double refillRate = Double.parseDouble(rateObj.toString());
-
-            // Wait until token is available
-            boolean allowed = rateLimiter.isAllowed(apiKey, capacity, refillRate);
-            if (!allowed) {
-                System.out.println("[" + LocalDateTime.now() + "] Bucket empty. Waiting...");
-                while (!rateLimiter.isAllowed(apiKey, capacity, refillRate)) {
-                    try {
-                        Thread.sleep(100); // backoff
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
+            while (!rateLimiter.isAllowed(apiKey, capacity, refillRate)) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
             }
 
             try {
-                long second = System.currentTimeMillis() / 1000;
-                String outgoingKey = "metrics:outgoing:" + apiKey + ":" + second;
+                String outgoingKey = "metrics:outgoing:" + apiKey + ":" + (System.currentTimeMillis() / 1000);
                 redis.opsForValue().increment(outgoingKey);
-                redis.expire(outgoingKey, java.time.Duration.ofSeconds(15));
+                redis.expire(outgoingKey, Duration.ofSeconds(15));
                 redis.opsForValue().decrement("queue_depth:" + apiKey);
             } catch (Exception e) {
-                System.err.println("Failed to update consumer metrics in Redis: " + e.getMessage());
+                log.warn("Failed to update consumer metrics in Redis: {}", e.getMessage());
             }
 
             String url = msg.getTargetUrl() + msg.getPath();
-
-            webClient.method(HttpMethod.valueOf(msg.getMethod()))
-                    .uri(url)
-                    .bodyValue(msg.getBody())
-                    .retrieve()
-                    .toBodilessEntity()
-                    .block(); // ensures order
-
-           System.out.println("[" + LocalDateTime.now() + "] Processed: " + url);
+            var spec = webClient.method(HttpMethod.valueOf(msg.getMethod())).uri(url);
+            byte[] body = msg.getBody();
+            var request = (body != null && body.length > 0)
+                    ? spec.contentType(MediaType.APPLICATION_JSON).bodyValue(body)
+                    : spec;
+            var response = request.retrieve().toBodilessEntity().block();
+            log.info("Forwarded {} {} -> {}", msg.getMethod(), url,
+                    response == null ? "no response" : response.getStatusCode().value());
         } catch (Exception e) {
-            System.err.println("Error processing message: " + e.getMessage());
-            e.printStackTrace();
-            // In a real app, might want to throw AmqpRejectAndDontRequeueException or
-            // similar
-            // to avoid infinite retry loops depending on the error type.
+            log.error("Error processing message: {}", e.getMessage(), e);
         }
     }
 }

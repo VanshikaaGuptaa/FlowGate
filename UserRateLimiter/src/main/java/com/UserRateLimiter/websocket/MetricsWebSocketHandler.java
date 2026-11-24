@@ -7,7 +7,9 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
-import java.io.IOException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -17,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 
 @Component
 public class MetricsWebSocketHandler extends TextWebSocketHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(MetricsWebSocketHandler.class);
 
     private final RedisTemplate<String, String> redisTemplate;
     private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(4);
@@ -31,7 +35,7 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
         String path = session.getUri().getPath();
         String apiKey = path.substring(path.lastIndexOf('/') + 1);
 
-        System.out.println("WebSocket metrics connection established for API key: " + apiKey);
+        log.debug("WebSocket metrics connection established for API key: {}", apiKey);
 
         ScheduledFuture<?> future = executor.scheduleAtFixedRate(() -> {
             if (!session.isOpen()) {
@@ -94,7 +98,7 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
                 session.sendMessage(new TextMessage(json));
 
             } catch (Exception e) {
-                System.err.println("Error sending metrics to WS client: " + e.getMessage());
+                log.warn("Error sending metrics to WS client: {}", e.getMessage());
             }
         }, 0, 1000, TimeUnit.MILLISECONDS);
 
@@ -103,7 +107,7 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
-        System.out.println("WebSocket metrics connection closed: " + session.getId());
+        log.debug("WebSocket metrics connection closed: {}", session.getId());
         cancelTask(session.getId());
     }
 

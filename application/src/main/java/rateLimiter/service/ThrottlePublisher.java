@@ -2,8 +2,9 @@ package rateLimiter.service;
 
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Component;
-import java.util.Map;
+
 import rateLimiter.config.RabbitConfig;
+import rateLimiter.dto.ThrottleRequest;
 
 @Component
 public class ThrottlePublisher {
@@ -14,10 +15,7 @@ public class ThrottlePublisher {
         this.rabbitTemplate = rabbitTemplate;
     }
 
-    public void publish(rateLimiter.dto.ThrottleRequest payload) {
-        rabbitTemplate.convertAndSend(
-                RabbitConfig.EXCHANGE,
-                RabbitConfig.ROUTING_KEY,
-                payload);
+    public void publish(ThrottleRequest payload) {
+        rabbitTemplate.convertAndSend(RabbitConfig.EXCHANGE, RabbitConfig.ROUTING_KEY, payload);
     }
 }

@@ -3,7 +3,6 @@ package com.UserRateLimiter.controller;
 import java.util.List;
 import java.util.Map;
 
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,13 +19,6 @@ import com.UserRateLimiter.payload.CreateApiRequest;
 
 @RestController
 @RequestMapping("/apis")
-@CrossOrigin(origins = {"http://localhost:5173",
-    "http://localhost:3000",
-    "http://flowgate.website",
-    "https://flowgate.website",
-    "http://www.flowgate.website",
-    "https://www.flowgate.website",
-    "https://ec2-18-207-124-88.compute-1.amazonaws.com"}, maxAge = 3600)
 public class ApiController {
 
     private final ApiService apiService;

@@ -141,7 +141,7 @@ HttpRequest request = HttpRequest.newBuilder()
     .uri(URI.create("http://localhost:8080/api/v1/orders"))
     .header("X-FlowGate-Key", "fg_live_99a8b7c6d5")
     .header("Content-Type", "application/json")
-    .POST(HttpRequest.BodyPublishers.ofString("{\"item_id\":\"item_992\"}"))
+    .POST(HttpRequest.BodyPublishers.ofString("{"item_id":"item_992"}"))
     .build();
 
 HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
