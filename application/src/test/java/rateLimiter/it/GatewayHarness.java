@@ -66,15 +66,41 @@ final class GatewayHarness {
             redis().opsForHash().putAll("api_key:" + apiKey, h);
         }
 
+        /** Route hash as the management service writes it: route:<id>. */
+        void createRoute(String routeId, String targetUrl, double capacity, double refillRate, String... extra) {
+            Map<String, String> h = new HashMap<>();
+            h.put("capacity", String.valueOf(capacity));
+            h.put("refillRate", String.valueOf(refillRate));
+            h.put("targetUrl", targetUrl);
+            for (int i = 0; i + 1 < extra.length; i += 2) {
+                h.put(extra[i], extra[i + 1]);
+            }
+            redis().opsForHash().putAll("route:" + routeId, h);
+        }
+
+        /** A key that belongs to a route: it carries only routeId (+ optional overrides). */
+        void createKeyOnRoute(String apiKey, String routeId, String... extra) {
+            Map<String, String> h = new HashMap<>();
+            h.put("routeId", routeId);
+            for (int i = 0; i + 1 < extra.length; i += 2) {
+                h.put(extra[i], extra[i + 1]);
+            }
+            redis().opsForHash().putAll("api_key:" + apiKey, h);
+        }
+
         /** POST /proxy; returns the HTTP status. */
         int send(String apiKey, String path) throws IOException, InterruptedException {
+            return sendRaw(apiKey, path).statusCode();
+        }
+
+        HttpResponse<String> sendRaw(String apiKey, String path) throws IOException, InterruptedException {
             HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/proxy"))
                     .header("X-API-Key", apiKey)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(
                             "{\"path\":\"" + path + "\",\"method\":\"POST\",\"data\":{\"p\":\"" + path + "\"}}"))
                     .build();
-            return http.send(req, HttpResponse.BodyHandlers.ofString()).statusCode();
+            return http.send(req, HttpResponse.BodyHandlers.ofString());
         }
 
         /** Takes DLQ messages for this API key (other keys' messages are dropped from the test's view). */

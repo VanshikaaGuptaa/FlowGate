@@ -285,4 +285,164 @@ class FlowGateIntegrationTest {
                     .untilAsserted(() -> assertThat(gw.admin().getQueueInfo("flowgate.q." + key)).isNull());
         }
     }
+
+    // 8. Routes: several keys, one limit ---------------------------------------------------------
+
+    @Test
+    void keysOfOneRouteShareOneFifoQueueAndOneRate() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String route = newKey();
+            String keyA = newKey();
+            String keyB = newKey();
+            gw.createRoute(route, up.url(), 1, 5);     // ONE shared bucket: 5 requests per second
+            gw.createKeyOnRoute(keyA, route);
+            gw.createKeyOnRoute(keyB, route);
+
+            List<String> sent = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {              // interleave the two keys
+                assertThat(gw.send(keyA, "/a" + i)).isEqualTo(202);
+                sent.add("/a" + i);
+                assertThat(gw.send(keyB, "/b" + i)).isEqualTo(202);
+                sent.add("/b" + i);
+            }
+
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(up.countOk()).isEqualTo(20));
+            List<Hit> hits = up.snapshot();
+            assertThat(hits.stream().map(Hit::path).collect(Collectors.toList()))
+                    .as("one FIFO queue across both keys").containsExactlyElementsOf(sent);
+            long spread = hits.get(hits.size() - 1).atMs() - hits.get(0).atMs();
+            assertThat(spread).as("20 requests through ONE 5 rps bucket take ~3.8 s, not ~1.9 s")
+                    .isGreaterThanOrEqualTo(3000);
+            // all of it ran through a single queue, named after the route
+            assertThat(gw.admin().getQueueInfo("flowgate.q." + route)).isNotNull();
+            assertThat(gw.admin().getQueueInfo("flowgate.q." + keyA)).isNull();
+        }
+    }
+
+    @Test
+    void perKeyCapRejectsOnlyTheKeyThatIsOverIt() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(503))) { // nothing finishes: depth stays
+            String route = newKey();
+            String noisy = newKey();
+            String quiet = newKey();
+            gw.createRoute(route, up.url(), 100, 100, "maxQueuedPerKey", "3");
+            gw.createKeyOnRoute(noisy, route);
+            gw.createKeyOnRoute(quiet, route);
+
+            List<Integer> statuses = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                statuses.add(gw.send(noisy, "/n" + i));
+            }
+            assertThat(statuses).containsExactly(202, 202, 202, 429, 429, 429);
+            var rejected = gw.sendRaw(noisy, "/n-more");
+            assertThat(rejected.statusCode()).isEqualTo(429);
+            assertThat(rejected.headers().firstValue("Retry-After")).isPresent();
+            assertThat(rejected.body()).contains("queue_full");
+
+            assertThat(gw.send(quiet, "/q0")).as("the other key on the route is unaffected").isEqualTo(202);
+            assertThat(gw.redis().opsForValue().get("queue_depth:" + noisy)).isEqualTo("3");
+            assertThat(gw.redis().opsForValue().get("route_depth:" + route)).isEqualTo("4");
+
+            // a per-key override wins over the route default
+            String vip = newKey();
+            gw.createKeyOnRoute(vip, route, "queueCap", "5");
+            int accepted = 0;
+            for (int i = 0; i < 8; i++) {
+                if (gw.send(vip, "/v" + i) == 202) accepted++;
+            }
+            assertThat(accepted).isEqualTo(5);
+        }
+    }
+
+    @Test
+    void deletingOneKeyDeadLettersOnlyItsMessagesAndTheRouteKeepsFlowing() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String route = newKey();
+            String keyA = newKey();
+            String keyB = newKey();
+            gw.createRoute(route, up.url(), 1, 1);
+            gw.createKeyOnRoute(keyA, route);
+            gw.createKeyOnRoute(keyB, route);
+
+            assertThat(gw.send(keyA, "/a1")).isEqualTo(202);
+            await().atMost(Duration.ofSeconds(5)).until(() -> up.countOk() == 1); // a1 took the only token
+            assertThat(gw.send(keyB, "/b1")).isEqualTo(202);
+            assertThat(gw.send(keyA, "/a2")).isEqualTo(202);
+            assertThat(gw.send(keyB, "/b2")).isEqualTo(202);
+
+            gw.redis().delete("api_key:" + keyA); // key A removed in the management service
+
+            List<Message> dead = gw.dlqFor(keyA, 15_000);
+            assertThat(dead).hasSize(1);
+            assertThat(dead.get(0).getMessageProperties().getHeaders())
+                    .containsEntry("x-reason", "API_KEY_DELETED").containsEntry("x-limit-id", route);
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(up.countOk()).isEqualTo(3));
+            assertThat(up.snapshot().stream().map(Hit::path)).containsExactly("/a1", "/b1", "/b2");
+        }
+    }
+
+    @Test
+    void changingTheRouteRateAppliesToRequestsAlreadyQueued() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String route = newKey();
+            String key = newKey();
+            gw.createRoute(route, up.url(), 1, 0.05);  // one request every 20 s
+            gw.createKeyOnRoute(key, route);
+            for (int i = 0; i < 3; i++) {
+                assertThat(gw.send(key, "/p" + i)).isEqualTo(202);
+            }
+            await().atMost(Duration.ofSeconds(5)).until(() -> up.countOk() == 1);
+
+            gw.redis().opsForHash().put("route:" + route, "refillRate", "50.0");
+            gw.redis().opsForHash().put("route:" + route, "capacity", "50.0");
+
+            // at the old rate this would take ~40 s; the waiting worker re-reads the route within ~5 s
+            await().atMost(Duration.ofSeconds(12)).untilAsserted(() -> assertThat(up.countOk()).isEqualTo(3));
+        }
+    }
+
+    @Test
+    void routeTargetIsUsedForQueuedRequestsAndUnusableRouteIsRefused() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String route = newKey();
+            String key = newKey();
+            gw.createKeyOnRoute(key, route);                  // route hash does not exist (yet)
+            var refused = gw.sendRaw(key, "/x");
+            assertThat(refused.statusCode()).isEqualTo(503);
+            assertThat(refused.body()).contains("route_unavailable");
+
+            gw.createRoute(route, up.url(), 10, 10);
+            assertThat(gw.send(key, "/ok")).isEqualTo(202);
+            await().atMost(Duration.ofSeconds(5)).until(() -> up.countOk() == 1);
+        }
+    }
+
+    @Test
+    void staleDepthCounterIsHealedWhenTheQueueIsEmpty() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String route = newKey();
+            String key = newKey();
+            gw.createRoute(route, up.url(), 10, 10, "maxQueuedPerKey", "2");
+            gw.createKeyOnRoute(key, route);
+            assertThat(gw.send(key, "/first")).isEqualTo(202);
+            await().atMost(Duration.ofSeconds(5)).until(() -> up.countOk() == 1);
+
+            // simulate a crash that left the counters stuck at the cap
+            gw.redis().opsForValue().set("queue_depth:" + key, "2");
+            gw.redis().opsForValue().set("route_depth:" + route, "2");
+            assertThat(gw.send(key, "/blocked")).isEqualTo(429);
+
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                assertThat(gw.redis().opsForValue().get("queue_depth:" + key)).isEqualTo("0");
+                assertThat(gw.redis().opsForValue().get("route_depth:" + route)).isEqualTo("0");
+            });
+            assertThat(gw.send(key, "/after")).isEqualTo(202);
+        }
+    }
 }

@@ -25,6 +25,7 @@ import rateLimiter.config.FlowgateProperties;
 import rateLimiter.queue.KeyConfig;
 import rateLimiter.queue.KeyConfigRepository;
 import rateLimiter.queue.QueueManager;
+import rateLimiter.queue.QueueMetrics;
 import rateLimiter.retry.CircuitStore;
 
 /**
@@ -48,6 +49,7 @@ public class QueueConsumerManager implements SmartLifecycle {
     private final KeyConfigRepository keys;
     private final QueueManager queues;
     private final CircuitStore circuitStore;
+    private final QueueMetrics metrics;
     private final ThrottleConsumer handler;
     private final ShutdownFlag shutdown;
     private final FlowgateProperties props;
@@ -56,18 +58,21 @@ public class QueueConsumerManager implements SmartLifecycle {
     private final Set<String> consuming = ConcurrentHashMap.newKeySet();
     /** limitId -> number of consecutive sweeps in which no api_key pointed at it. */
     private final Map<String, Integer> goneSweeps = new HashMap<>();
+    /** limitId -> consecutive sweeps in which its queue was empty with nothing in flight. */
+    private final Map<String, Integer> emptySweeps = new HashMap<>();
     /** Consumer already removed but the queue delete failed: retried on later sweeps. */
     private final Set<String> pendingDeletes = new java.util.HashSet<>();
     private ScheduledExecutorService scheduler;
     private volatile boolean running;
 
     public QueueConsumerManager(RedisTemplate<String, Object> redis, KeyConfigRepository keys, QueueManager queues,
-            CircuitStore circuitStore, ThrottleConsumer handler, ShutdownFlag shutdown, FlowgateProperties props,
+            CircuitStore circuitStore, QueueMetrics metrics, ThrottleConsumer handler, ShutdownFlag shutdown, FlowgateProperties props,
             CachingConnectionFactory connectionFactory) {
         this.redis = redis;
         this.keys = keys;
         this.queues = queues;
         this.circuitStore = circuitStore;
+        this.metrics = metrics;
         this.handler = handler;
         this.shutdown = shutdown;
         this.props = props;
@@ -168,6 +173,7 @@ public class QueueConsumerManager implements SmartLifecycle {
 
     /** Package-private so tests can run a sweep on demand. */
     void discover() {
+        Map<String, java.util.List<String>> keysByLimit = new HashMap<>();
         Set<String> live = new java.util.HashSet<>();
         ScanOptions options = ScanOptions.scanOptions().match("api_key:*").count(200).build();
         try (Cursor<String> cursor = redis.scan(options)) {
@@ -177,6 +183,7 @@ public class QueueConsumerManager implements SmartLifecycle {
                 KeyConfig cfg = keys.find(apiKey);
                 if (cfg != null) {
                     live.add(cfg.limitId());
+                    keysByLimit.computeIfAbsent(cfg.limitId(), k -> new java.util.ArrayList<>()).add(apiKey);
                 }
             }
         }
@@ -199,9 +206,31 @@ public class QueueConsumerManager implements SmartLifecycle {
         for (String limitId : Set.copyOf(consuming)) {
             if (live.contains(limitId)) {
                 goneSweeps.remove(limitId);
+                reconcileDepths(limitId, keysByLimit.getOrDefault(limitId, java.util.List.of()));
             } else {
                 considerRemoval(limitId);
             }
+        }
+    }
+
+    /**
+     * Self-heal: when a queue has been empty, with nothing in flight, on two sweeps in a row, its
+     * depth counters must be 0. A crash between an ack and the counter update could otherwise leave
+     * a key permanently at its queue cap.
+     */
+    private void reconcileDepths(String limitId, java.util.List<String> apiKeys) {
+        try {
+            QueueInformation info = queues.info(limitId);
+            boolean inflight = Boolean.TRUE.equals(redis.hasKey(ThrottleConsumer.inflightKey(limitId)));
+            if (info == null || info.getMessageCount() != 0 || inflight) {
+                emptySweeps.remove(limitId);
+                return;
+            }
+            if (emptySweeps.merge(limitId, 1, Integer::sum) >= 2) {
+                metrics.resetDepths(apiKeys, limitId);
+            }
+        } catch (Exception e) {
+            log.debug("limitId={} depth reconcile skipped: {}", limitId, e.getMessage());
         }
     }
 

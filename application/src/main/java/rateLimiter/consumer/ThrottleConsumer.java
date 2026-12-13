@@ -20,6 +20,7 @@ import rateLimiter.queue.DeadLetterService;
 import rateLimiter.queue.KeyConfig;
 import rateLimiter.queue.KeyConfigRepository;
 import rateLimiter.queue.MessageCodec;
+import rateLimiter.queue.QueueMetrics;
 import rateLimiter.queue.PublishFailedException;
 import rateLimiter.retry.BackoffPolicy;
 import rateLimiter.retry.CircuitBreaker;
@@ -51,6 +52,7 @@ public class ThrottleConsumer {
     private final BackoffPolicy backoff;
     private final DeadLetterService deadLetters;
     private final MessageCodec codec;
+    private final QueueMetrics metrics;
     private final RedisTemplate<String, Object> redis;
     private final FlowgateProperties props;
     private final ShutdownFlag shutdown;
@@ -59,7 +61,7 @@ public class ThrottleConsumer {
 
     public ThrottleConsumer(KeyConfigRepository keys, RateLimiterService limiter, UpstreamClient upstream,
             CircuitBreaker circuit, BackoffPolicy backoff, DeadLetterService deadLetters, MessageCodec codec,
-            RedisTemplate<String, Object> redis, FlowgateProperties props, ShutdownFlag shutdown, Clock clock) {
+            QueueMetrics metrics, RedisTemplate<String, Object> redis, FlowgateProperties props, ShutdownFlag shutdown, Clock clock) {
         this.keys = keys;
         this.limiter = limiter;
         this.upstream = upstream;
@@ -67,6 +69,7 @@ public class ThrottleConsumer {
         this.backoff = backoff;
         this.deadLetters = deadLetters;
         this.codec = codec;
+        this.metrics = metrics;
         this.redis = redis;
         this.props = props;
         this.shutdown = shutdown;
@@ -145,12 +148,7 @@ public class ThrottleConsumer {
                     req.getAttempts(), e.toString());
             return;
         }
-        try {
-            redis.opsForValue().decrement("queue_depth:" + req.getApiKey());
-        } catch (Exception e) {
-            log.warn("limitId={} attempt={} could not update queue_depth: {}", limitId, req.getAttempts(),
-                    e.getMessage());
-        }
+        metrics.release(req.getApiKey(), limitId);
     }
 
     /** Runs the attempt/retry loop until the message reaches a final state. */
@@ -171,6 +169,11 @@ public class ThrottleConsumer {
             if (!cfg.usable()) {
                 deadLetter(req, limitId, "INVALID_KEY_CONFIG", null, "capacity/refillRate missing or invalid", null);
                 return;
+            }
+
+            // The route owns the target: an edited target URL applies to requests already queued.
+            if (cfg.targetUrl() != null && !cfg.targetUrl().isBlank()) {
+                req.setTargetUrl(cfg.targetUrl().trim());
             }
 
             long pause = circuit.pauseRemainingMs(limitId);
@@ -290,14 +293,7 @@ public class ThrottleConsumer {
     }
 
     private void recordOutgoing(String apiKey, String limitId, int attemptNo) {
-        try {
-            String k = "metrics:outgoing:" + apiKey + ":" + (clock.millis() / 1000);
-            redis.opsForValue().increment(k);
-            redis.expire(k, Duration.ofSeconds(15));
-        } catch (Exception e) {
-            log.warn("limitId={} attempt={} failed to update outgoing metrics: {}", limitId, attemptNo,
-                    e.getMessage());
-        }
+        metrics.outgoing(apiKey, limitId);
     }
 
     // ---- waiting ----
