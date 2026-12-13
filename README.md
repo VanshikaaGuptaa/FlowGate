@@ -52,10 +52,25 @@ Imagine 100 people try to hit your API at once. Without a gatekeeper, your serve
 [Your Backend :9000]
 ```
 
-**Limit id.** Every API key belongs to a *limit*. Today each key is its own limit
-(`limitId == apiKey`); an optional `limitId` field in the Redis hash `api_key:<key>` lets several keys
-share one queue and one token bucket later. The queue, the bucket (`rate_limit:<limitId>`) and the
-circuit state (`circuit:<limitId>`) are all keyed by the limit id.
+**Routes and keys.** A **route** is one upstream: a target URL plus ONE rate limit. You create API keys
+*under* a route, and **all keys of a route share that limit automatically**: one queue, one token bucket,
+one retry/pause state. Think of a payment provider that allows you 50 requests a second in total: make it
+one route, then give the checkout service and the refund service their own keys under it. Keys are
+identities (who is calling, revocation, per-key numbers); the route is what you are protecting.
+
+- The gateway looks up key → route (`api_key:<key>` has `routeId`; `route:<routeId>` has `targetUrl`,
+  `capacity`, `refillRate`, `maxQueuedPerKey`, `maxRetryAgeSeconds`). The route id is the *limit id*:
+  the queue is `flowgate.q.<routeId>`, the bucket `rate_limit:<routeId>`, the pause state
+  `circuit:<routeId>`.
+- Requests from all keys of a route wait in **one FIFO queue** and go out in arrival order.
+- **Per-key cap.** A key may have only `maxQueuedPerKey` requests waiting (default 1000, editable per
+  route, with an optional override per key). Over the cap that key gets `429 queue_full` with
+  `Retry-After`; other keys of the route are not affected, so one noisy key cannot fill the shared queue.
+  A request counts until it is finally acked (delivered, rejected or dead-lettered). Fair sharing between
+  keys inside one route (instead of strict arrival order) is a possible later addition.
+- Editing a route (rate, target URL, cap) applies at once, also to requests already queued.
+- Keys created before routes existed are migrated automatically: each becomes a route of its own with
+  the same id, so nothing changes for them.
 
 **Queues.** Queues are created the first time something is published to them. Each is a durable quorum
 queue with *single active consumer*: if you run several gateway instances (`docker compose up --scale
@@ -75,7 +90,7 @@ moved to its per-limit queue. This can be removed in a later release.
 ```
 FlowGate/
 ├── application/          🧠 Gateway (rate limiter + proxy + queue worker)
-├── UserRateLimiter/      🎛️  Management API (users + API key CRUD)
+├── UserRateLimiter/      🎛️  Management API (users, routes, API keys)
 ├── user-rate-limiter-ui/ 🖥️  React Dashboard
 ├── demo/                 🏪 Sample backend being protected
 └── load_test.py          🧪 Load testing script
@@ -91,8 +106,8 @@ FlowGate/
 - If exceeded → `503 Service Unavailable` (before even checking the API key)
 
 ### 🪣 Per-Key Token Bucket
-- Each limit has its own bucket of tokens in Redis (`rate_limit:<limitId>`), described by `capacity`
-  and `refillRate` in the key's `api_key:<key>` hash
+- Each route has its own bucket of tokens in Redis (`rate_limit:<routeId>`), described by `capacity`
+  and `refillRate` in the route's `route:<routeId>` hash. All keys of the route draw from this one bucket
 - Each attempt to call your backend consumes 1 token; tokens refill at `refillRate` per second
 - If the bucket is empty, the worker asks Redis exactly when the next token will exist and sleeps until
   then (at least 10 ms, at most 1 s per sleep). It does not poll, and no request is dropped
@@ -220,18 +235,29 @@ Content-Type: application/json
 { "email": "you@example.com", "password": "yourpassword" }
 ```
 
-**Create an API key:**
+**Create a route** (a target URL and one shared rate):
 ```http
-POST http://localhost:8081/apis
+POST http://localhost:8081/routes
 Authorization: Bearer <token>
 Content-Type: application/json
-{ "name": "My API", "targetUrl": "http://localhost:9000", "capacity": 10, "refillRate": 2 }
+{ "name": "Payment gateway", "targetUrl": "http://localhost:9000",
+  "capacity": 10, "refillRate": 2, "maxQueuedPerKey": 1000 }
 ```
-> Save the `apiKey` from the response!
+
+**Add API keys under it** (use the route `id` from the response):
+```http
+POST http://localhost:8081/routes/<id>/keys
+Authorization: Bearer <token>
+Content-Type: application/json
+{ "name": "checkout" }
+```
+> Save the `apiKey` from the response! Add as many keys as you like; they all share the route's rate.
+> The dashboard does the same thing: create a route, then **Add key** on its card.
 
 **Or set one manually in Redis (quick test):**
 ```bash
-hset api_key:MY_KEY capacity 10 refillRate 5 targetUrl http://localhost:9000
+hset route:MY_ROUTE capacity 10 refillRate 5 targetUrl http://localhost:9000 maxQueuedPerKey 1000
+hset api_key:MY_KEY routeId MY_ROUTE
 ```
 
 ---
@@ -315,8 +341,14 @@ python load_test.py
 |---|---|---|
 | `POST` | `/auth/register` | Register a new user |
 | `POST` | `/auth/login` | Login and get JWT token |
-| `POST` | `/apis` | Create an API key (JWT required) |
-| `GET` | `/apis` | List your API keys with live status (JWT required) |
+| `GET` | `/routes` | Your routes with their keys, queue depth per route and per key, and status `ACTIVE`/`PAUSED` (JWT required) |
+| `POST` | `/routes` | Create a route: `name`, `targetUrl`, `capacity`, `refillRate`, optional `maxQueuedPerKey`, `maxRetryAgeSeconds` |
+| `PUT` | `/routes/{id}` | Change a route; applies immediately, also to queued requests |
+| `DELETE` | `/routes/{id}?deleteKeys=true` | Delete a route. Without `deleteKeys=true` it refuses (409) while the route still has keys |
+| `POST` | `/routes/{id}/keys` | Create an API key under a route: `name`, optional `queueCap` |
+| `DELETE` | `/routes/{id}/keys/{keyId}` | Delete a key. Its queued requests are dead-lettered (`API_KEY_DELETED`) |
+| `POST` / `GET` | `/apis` | Older one-API-one-key calls, kept for compatibility (each API is a route with one key) |
+| WebSocket | `/ws/metrics/{apiKey}` and `/ws/metrics/route/{routeId}` | Live per-second numbers for one key, or for the whole route |
 
 ---
 
