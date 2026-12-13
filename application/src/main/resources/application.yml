@@ -27,5 +27,25 @@ flowgate:
   global-rps: ${FLOWGATE_GLOBAL_RPS:500}
   default-target-url: ${PROXY_TARGET_URL:http://localhost:9000}
   forward:
-    connect-timeout-ms: 3000
-    response-timeout-ms: 30000
+    connect-timeout-ms: 5000       # time allowed to open a connection to the upstream
+    response-timeout-ms: 30000     # time allowed to wait for the upstream's response
+  queue:
+    exchange: flowgate.exchange
+    queue-prefix: flowgate.q.      # queue name = prefix + limitId
+    dead-letter-queue: flowgate.dlq
+    confirm-timeout-ms: 5000       # POST /proxy waits this long for the broker to confirm
+    discovery-interval-ms: 10000   # how often api_key:* is scanned for new/removed limits
+    consumer-timeout-ms: 7200000   # RabbitMQ x-consumer-timeout; retrying holds a message unacked
+    delivery-limit: 1000           # quorum-queue redelivery limit (RabbitMQ default is 20)
+  wait:                            # sleep-until-next-token is clamped to this range
+    min-ms: 10
+    max-ms: 1000
+  retry:
+    base-backoff-ms: 1000          # delay = random(0, min(max, base * 2^attempt))
+    max-backoff-ms: 60000
+    max-age-seconds: 3600          # give up after this long (per key: maxRetryAgeSeconds)
+    retry-after-jitter-ms: 1000    # random 0..N added on top of a Retry-After wait
+  circuit:
+    failure-threshold: 5           # consecutive retryable failures before the limit is paused
+    initial-pause-ms: 5000         # first pause; doubles on each further failure
+    max-pause-ms: 300000

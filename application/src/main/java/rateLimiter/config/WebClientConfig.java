@@ -16,7 +16,7 @@ public class WebClientConfig {
 
     @Bean
     public WebClient webClient(
-            @Value("${flowgate.forward.connect-timeout-ms:3000}") int connectTimeoutMs,
+            @Value("${flowgate.forward.connect-timeout-ms:5000}") int connectTimeoutMs,
             @Value("${flowgate.forward.response-timeout-ms:30000}") long responseTimeoutMs) {
         HttpClient httpClient = HttpClient.create()
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)

@@ -20,6 +20,9 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 
 import rateLimiter.dto.ProxyRequest;
 import rateLimiter.dto.ThrottleRequest;
+import rateLimiter.queue.KeyConfig;
+import rateLimiter.queue.KeyConfigRepository;
+import rateLimiter.queue.PublishFailedException;
 import rateLimiter.service.RateLimiterService;
 import rateLimiter.service.ThrottlePublisher;
 
@@ -30,17 +33,20 @@ public class ProxyController {
     private static final Logger log = LoggerFactory.getLogger(ProxyController.class);
 
     private final RedisTemplate<String, Object> redis;
+    private final KeyConfigRepository keyConfigs;
     private final RateLimiterService rateLimiter;
     private final ThrottlePublisher throttlePublisher;
     private final int globalRps;
     private final String defaultTargetUrl;
     private final ObjectMapper objectMapper = new ObjectMapper().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
 
-    public ProxyController(RedisTemplate<String, Object> redis, RateLimiterService rateLimiter,
+    public ProxyController(RedisTemplate<String, Object> redis, KeyConfigRepository keyConfigs,
+            RateLimiterService rateLimiter,
             ThrottlePublisher throttlePublisher,
             @Value("${flowgate.global-rps:500}") int globalRps,
             @Value("${flowgate.default-target-url:http://localhost:9000}") String defaultTargetUrl) {
         this.redis = redis;
+        this.keyConfigs = keyConfigs;
         this.rateLimiter = rateLimiter;
         this.throttlePublisher = throttlePublisher;
         this.globalRps = globalRps;
@@ -56,8 +62,8 @@ public class ProxyController {
         if (apiKey == null || apiKey.isBlank()) {
             return error(401, "missing_api_key", "Missing X-API-Key header.");
         }
-        Map<Object, Object> config = redis.opsForHash().entries("api_key:" + apiKey);
-        if (config.isEmpty()) {
+        KeyConfig config = keyConfigs.find(apiKey);
+        if (config == null) {
             return error(401, "invalid_api_key", "Unknown API key.");
         }
 
@@ -75,7 +81,7 @@ public class ProxyController {
         if (!path.startsWith("/")) {
             path = "/" + path;
         }
-        String targetUrl = (String) config.get("targetUrl");
+        String targetUrl = config.targetUrl();
         targetUrl = (targetUrl == null || targetUrl.isBlank()) ? defaultTargetUrl : targetUrl.trim();
         String method = (req.getMethod() != null && !req.getMethod().isBlank())
                 ? req.getMethod().toUpperCase() : "POST";
@@ -89,18 +95,31 @@ public class ProxyController {
             return error(400, "invalid_data", "The 'data' field could not be serialised.");
         }
 
-        // 4. Metrics + enqueue.
+        // 4. Metrics + enqueue. queue_depth goes up now and comes down only when the message is
+        //    finally acked by a worker (or here, if it never made it into the queue).
+        String limitId = config.limitId();
         try {
             String incomingKey = "metrics:incoming:" + apiKey + ":" + (System.currentTimeMillis() / 1000);
             redis.opsForValue().increment(incomingKey);
             redis.expire(incomingKey, Duration.ofSeconds(15));
             redis.opsForValue().increment("queue_depth:" + apiKey);
         } catch (Exception e) {
-            log.warn("Failed to record metrics in Redis: {}", e.getMessage());
+            log.warn("limitId={} attempt=0 failed to record metrics in Redis: {}", limitId, e.getMessage());
         }
 
-        throttlePublisher.publish(new ThrottleRequest(apiKey, method, targetUrl, path, bodyBytes));
-        log.debug("Queued {} {}{}", method, targetUrl, path);
+        try {
+            throttlePublisher.publish(new ThrottleRequest(apiKey, limitId, method, targetUrl, path, bodyBytes,
+                    System.currentTimeMillis()));
+        } catch (PublishFailedException e) {
+            log.error("limitId={} attempt=0 could not queue request: {}", limitId, e.getMessage());
+            try {
+                redis.opsForValue().decrement("queue_depth:" + apiKey);
+            } catch (Exception ignored) {
+                // metrics only
+            }
+            return ResponseEntity.status(503).header("Retry-After", "1")
+                    .body(Map.of("error", "queue_unavailable", "message", "could not queue request, retry"));
+        }
 
         return ResponseEntity.status(202)
                 .body(Map.of("status", "QUEUED", "message", "Request accepted and queued"));
