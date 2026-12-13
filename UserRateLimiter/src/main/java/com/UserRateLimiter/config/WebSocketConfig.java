@@ -18,7 +18,9 @@ public class WebSocketConfig implements WebSocketConfigurer {
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        registry.addHandler(metricsWebSocketHandler, "/ws/metrics/*")
+        // /ws/metrics/<apiKey>          one key's counters
+        // /ws/metrics/route/<routeId>   the whole route (all its keys)
+        registry.addHandler(metricsWebSocketHandler, "/ws/metrics/*", "/ws/metrics/route/*")
                 .setAllowedOrigins("*");
     }
 }

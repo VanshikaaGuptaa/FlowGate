@@ -18,6 +18,16 @@ public class ApiDefinition {
     private double capacity;
     private double refillRate;
 
+    /**
+     * The route this key belongs to; it owns target URL and rate limit. The target/capacity/refill
+     * columns above are legacy: kept only so old rows and old gateways keep working.
+     */
+    @ManyToOne
+    private Route route;
+
+    /** Optional override of the route's per-key queue cap. */
+    private Integer queueCap;
+
     @ManyToOne
     private User user;
 
@@ -67,6 +77,22 @@ public class ApiDefinition {
 
     public void setRefillRate(double refillRate) {
         this.refillRate = refillRate;
+    }
+
+    public Route getRoute() {
+        return route;
+    }
+
+    public void setRoute(Route route) {
+        this.route = route;
+    }
+
+    public Integer getQueueCap() {
+        return queueCap;
+    }
+
+    public void setQueueCap(Integer queueCap) {
+        this.queueCap = queueCap;
     }
 
     public User getUser() {
