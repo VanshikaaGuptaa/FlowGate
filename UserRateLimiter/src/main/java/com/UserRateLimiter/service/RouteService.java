@@ -205,6 +205,11 @@ public class RouteService {
         return users.findByEmail(email).orElseThrow(() -> ApiException.notFound("User not found."));
     }
 
+    /** The route, if it belongs to this user; otherwise a 404 (other users' ids are not revealed). */
+    public Route findOwned(String email, Long id) {
+        return ownedRoute(email, id);
+    }
+
     private Route ownedRoute(String email, Long id) {
         Route r = routes.findById(id).orElseThrow(() -> ApiException.notFound("Route not found."));
         if (r.getUser() == null || !r.getUser().getEmail().equals(email)) {
