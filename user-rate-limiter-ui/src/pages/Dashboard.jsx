@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { getRoutes, createRoute } from "../api/routeApi";
 import RouteCard from "./RouteCard";
 
-export default function Dashboard({ onLogout, onSelectApi }) {
+export default function Dashboard({ onLogout, onSelectApi, onOpenReport }) {
     const [routes, setRoutes] = useState([]);
     const [name, setName] = useState("");
     const [targetUrl, setTargetUrl] = useState("");
@@ -267,6 +267,7 @@ Content-Type: application/json
                                     route={route}
                                     onChanged={loadRoutes}
                                     onSelectApi={onSelectApi}
+                                    onOpenReport={onOpenReport}
                                 />
                             ))}
                         </div>

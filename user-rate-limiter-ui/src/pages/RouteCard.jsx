@@ -8,7 +8,7 @@ const statusStyles = {
 
 const errorText = (err, fallback) => err.response?.data?.message || fallback;
 
-export default function RouteCard({ route, onChanged, onSelectApi }) {
+export default function RouteCard({ route, onChanged, onSelectApi, onOpenReport }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [newKeyName, setNewKeyName] = useState("");
@@ -250,6 +250,10 @@ export default function RouteCard({ route, onChanged, onSelectApi }) {
         <button onClick={openRouteMetrics}
           className="px-3 py-1.5 text-xs font-semibold text-indigo-300 hover:text-white border border-indigo-500/30 hover:bg-indigo-500/10 rounded-lg">
           📊 Route metrics
+        </button>
+        <button onClick={() => onOpenReport(route)}
+          className="px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:text-white border border-emerald-500/30 hover:bg-emerald-500/10 rounded-lg">
+          📄 Report
         </button>
         <div className="flex gap-2">
           <button onClick={startEdit}
