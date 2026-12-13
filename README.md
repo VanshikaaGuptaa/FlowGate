@@ -112,7 +112,7 @@ returns an error or rate-limits you, the customer's payment is retried, not forg
 | Backend answer | What FlowGate does |
 |---|---|
 | `2xx` | Done. |
-| `4xx` (except 408, 425, 429), e.g. `400`, `402`, `404` | Done, **not retried**. A declined payment is an answer, not a failure. It is logged. |
+| `4xx` (except 408, 425, 429), e.g. `400`, `402`, `404`; also `1xx`/`3xx` (redirects are not followed) | **Not retried** (a declined payment is an answer, not an error), but also not forgotten: the request goes to `flowgate.dlq` with reason `UPSTREAM_REJECTED`, `x-last-status` and the first 2 KB of the response in `x-last-body`. The backend counts as alive for pausing purposes. |
 | `408`, `425`, `429`, any `5xx` | Retried. |
 | Timeout, connection refused or reset, DNS failure | Retried. |
 
@@ -129,9 +129,12 @@ limit straight away for the `Retry-After` time.
 
 **When does it give up?** When the next attempt would be more than one hour after the request was
 accepted (`flowgate.retry.max-age-seconds`; override per key with a `maxRetryAgeSeconds` field in
-`api_key:<key>`), or when the key was deleted. The request is then moved to the dead-letter queue
-`flowgate.dlq` with headers `x-api-key`, `x-limit-id`, `x-reason` (`MAX_AGE_EXCEEDED`, `API_KEY_DELETED`,
-`INVALID_REQUEST`, ...), `x-attempts`, `x-last-status`, `x-last-error`, `x-enqueued-at`, `x-failed-at`,
+`api_key:<key>`), or when the key was deleted. **The maximum retry age is capped at 2 hours** (just under
+it, in fact: `flowgate.queue.consumer-timeout-ms` minus a minute), whatever you configure, because a request
+being retried is held unacked and RabbitMQ would otherwise close the channel. The request is then moved to the dead-letter queue
+`flowgate.dlq` with headers `x-api-key`, `x-limit-id`, `x-reason` (`MAX_AGE_EXCEEDED`, `UPSTREAM_REJECTED`,
+`API_KEY_DELETED`, `INVALID_REQUEST`, ...), `x-attempts`, `x-last-status`, `x-last-error`, `x-last-body`,
+`x-enqueued-at`, `x-failed-at`,
 and the counter `metrics:failed:<limitId>` goes up. Nothing reads that queue yet; it is the list a future
 dashboard can show and replay from.
 
@@ -305,7 +308,7 @@ python load_test.py
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/proxy` | Send a proxied request. Requires `X-API-Key` header + JSON body with `path`. |
-| `POST` | `/rate-limit/check?key=X&capacity=10&refillRate=1` | Manually test if a key is allowed |
+| `POST` | `/rate-limit/check?key=X&capacity=10&refillRate=1` | Take a token from bucket `rate_limit:X` if there is one. Returns `{"allowed": true, "tokensLeft": 9}`, or `{"allowed": false, "tokensLeft": 0, "retryAfterMs": 750}` (time until the next token). Uses the same bucket as real traffic. |
 
 ### Management API — `UserRateLimiter` (port 8081)
 | Method | Endpoint | Description |

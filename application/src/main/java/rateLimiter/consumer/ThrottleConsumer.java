@@ -165,11 +165,11 @@ public class ThrottleConsumer {
 
             KeyConfig cfg = keys.find(apiKey);
             if (cfg == null) {
-                deadLetter(req, limitId, "API_KEY_DELETED", null, "api key no longer exists");
+                deadLetter(req, limitId, "API_KEY_DELETED", null, "api key no longer exists", null);
                 return;
             }
             if (!cfg.usable()) {
-                deadLetter(req, limitId, "INVALID_KEY_CONFIG", null, "capacity/refillRate missing or invalid");
+                deadLetter(req, limitId, "INVALID_KEY_CONFIG", null, "capacity/refillRate missing or invalid", null);
                 return;
             }
 
@@ -198,13 +198,16 @@ public class ThrottleConsumer {
                     return;
                 }
                 case PERMANENT -> {
-                    circuit.recordSuccess(limitId); // the upstream answered; it is up
-                    log.warn("limitId={} attempt={} upstream rejected {} {}{} with {}; not retrying", limitId,
-                            attemptNo, req.getMethod(), req.getTargetUrl(), req.getPath(), c.status());
+                    // The upstream answered, so it is alive; but nobody sees this failure unless we
+                    // keep it, so it goes to the dead-letter queue before the ack.
+                    circuit.recordSuccess(limitId);
+                    log.warn("limitId={} attempt={} upstream rejected {} {}{} with {}; dead-lettering, not retrying",
+                            limitId, attemptNo, req.getMethod(), req.getTargetUrl(), req.getPath(), c.status());
+                    deadLetter(req, limitId, "UPSTREAM_REJECTED", c.status(), c.error(), c.body());
                     return;
                 }
                 case INVALID -> {
-                    deadLetter(req, limitId, "INVALID_REQUEST", null, c.error());
+                    deadLetter(req, limitId, "INVALID_REQUEST", null, c.error(), null);
                     return;
                 }
                 case RETRYABLE -> {
@@ -216,7 +219,7 @@ public class ThrottleConsumer {
                     if (age > maxAge) {
                         log.warn("limitId={} attempt={} giving up: next attempt would be at age {} ms > max {} ms",
                                 limitId, attemptNo, age, maxAge);
-                        deadLetter(req, limitId, "MAX_AGE_EXCEEDED", c.status(), c.error());
+                        deadLetter(req, limitId, "MAX_AGE_EXCEEDED", c.status(), c.error(), c.body());
                         return;
                     }
                     log.warn("limitId={} attempt={} failed ({}); retrying in {} ms", limitId, attemptNo,
@@ -255,11 +258,12 @@ public class ThrottleConsumer {
         }
     }
 
-    private void deadLetter(ThrottleRequest req, String limitId, String reason, Integer status, String error)
+    private void deadLetter(ThrottleRequest req, String limitId, String reason, Integer status, String error,
+            String body)
             throws InterruptedException {
         while (true) {
             try {
-                deadLetters.deadLetter(req, limitId, reason, status, error, clock.millis());
+                deadLetters.deadLetter(req, limitId, reason, status, error, body, clock.millis());
                 break;
             } catch (PublishFailedException e) {
                 log.error("limitId={} attempt={} dead-letter publish not confirmed ({}); retrying in 2 s",

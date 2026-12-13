@@ -30,10 +30,11 @@ public class DeadLetterService {
     /**
      * @param lastStatus last HTTP status seen, or null
      * @param lastError  last error text, or null
+     * @param lastBody   first 2 KB of the last response body, or null
      * @throws PublishFailedException if the DLQ publish was not confirmed (caller must not ack)
      */
     public void deadLetter(ThrottleRequest r, String limitId, String reason, Integer lastStatus,
-            String lastError, long now) {
+            String lastError, String lastBody, long now) {
         Message m = codec.toMessage(r);
         MessageProperties p = m.getMessageProperties();
         p.setHeader("x-api-key", r.getApiKey());
@@ -42,6 +43,7 @@ public class DeadLetterService {
         p.setHeader("x-attempts", r.getAttempts());
         p.setHeader("x-last-status", lastStatus == null ? "" : String.valueOf(lastStatus));
         p.setHeader("x-last-error", lastError == null ? "" : lastError);
+        p.setHeader("x-last-body", lastBody == null ? "" : lastBody);
         p.setHeader("x-enqueued-at", r.getEnqueuedAt() == null ? now : r.getEnqueuedAt());
         p.setHeader("x-failed-at", now);
         // default exchange: routing key = queue name

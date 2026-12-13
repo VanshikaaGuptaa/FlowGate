@@ -30,7 +30,7 @@ import rateLimiter.it.GatewayHarness.Upstream;
 class FlowGateIntegrationTest {
 
     @Container
-    static final RabbitMQContainer RABBIT = new RabbitMQContainer("rabbitmq:3.13-management-alpine");
+    static final RabbitMQContainer RABBIT  /* keep in sync with docker-compose.yml */ = new RabbitMQContainer("rabbitmq:3.13.7-management-alpine");
 
     @Container
     static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7-alpine").withExposedPorts(6379);
@@ -156,23 +156,59 @@ class FlowGateIntegrationTest {
         }
     }
 
-    // 5. Permanent client error ---------------------------------------------------------------
+    // 5. Permanent rejection ------------------------------------------------------------------
 
     @Test
-    void clientErrorIsAckedAndNotRetried() throws Exception {
+    void clientErrorIsNotRetriedButDeadLetteredWithStatusAndBody() throws Exception {
+        String longBody = "x".repeat(5000);
         try (Gateway gw = gateway(Map.of());
-                Upstream up = new Upstream(r -> GatewayHarness.status(400))) {
+                Upstream up = new Upstream(r -> r.getPath().equals("/declined")
+                        ? new okhttp3.mockwebserver.MockResponse().setResponseCode(402)
+                                .setBody("{\"error\":\"card_declined\"}" + longBody)
+                        : GatewayHarness.status(200))) {
             String key = newKey();
             gw.createKey(key, up.url(), 100, 100);
             assertThat(gw.send(key, "/declined")).isEqualTo(202);
+            assertThat(gw.send(key, "/next")).isEqualTo(202);
 
-            await().atMost(Duration.ofSeconds(5)).until(() -> up.snapshot().size() == 1);
+            List<Message> dead = gw.dlqFor(key, 10_000);
+            assertThat(dead).hasSize(1);
+            var h = dead.get(0).getMessageProperties().getHeaders();
+            assertThat(h.get("x-reason")).isEqualTo("UPSTREAM_REJECTED");
+            assertThat(h.get("x-last-status")).hasToString("402");
+            assertThat(h.get("x-api-key")).isEqualTo(key);
+            String body = h.get("x-last-body").toString();
+            assertThat(body).startsWith("{\"error\":\"card_declined\"}");
+            assertThat(body.length()).as("first 2 KB only").isEqualTo(2048);
+
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(up.count("/next")).isEqualTo(1));
+            Thread.sleep(1000);
+            assertThat(up.count("/declined")).as("never retried").isEqualTo(1);
             await().atMost(Duration.ofSeconds(3)).untilAsserted(
                     () -> assertThat(gw.redis().opsForValue().get("queue_depth:" + key)).isEqualTo("0"));
-            Thread.sleep(1500);
-            assertThat(up.snapshot()).as("never retried").hasSize(1);
             assertThat(gw.admin().getQueueInfo("flowgate.q." + key).getMessageCount()).isZero();
-            assertThat(gw.dlqFor(key, 800)).as("a 4xx is an answer, not a failure").isEmpty();
+            assertThat(gw.redis().opsForValue().get("metrics:failed:" + key)).isEqualTo("1");
+            // the upstream answered, so the circuit must not have counted it as a failure
+            assertThat(gw.redis().opsForHash().get("circuit:" + key, "consecutiveFailures")).isIn(null, "0");
+        }
+    }
+
+    @Test
+    void redirectIsNotFollowedAndIsDeadLettered() throws Exception {
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> new okhttp3.mockwebserver.MockResponse().setResponseCode(302)
+                        .setHeader("Location", "/elsewhere").setBody("moved"))) {
+            String key = newKey();
+            gw.createKey(key, up.url(), 100, 100);
+            assertThat(gw.send(key, "/old")).isEqualTo(202);
+
+            List<Message> dead = gw.dlqFor(key, 10_000);
+            assertThat(dead).hasSize(1);
+            var h = dead.get(0).getMessageProperties().getHeaders();
+            assertThat(h.get("x-reason")).isEqualTo("UPSTREAM_REJECTED");
+            assertThat(h.get("x-last-status")).hasToString("302");
+            assertThat(h.get("x-last-body")).isEqualTo("moved");
+            assertThat(up.snapshot()).hasSize(1);
         }
     }
 
@@ -230,6 +266,12 @@ class FlowGateIntegrationTest {
             assertThat(gw.send(key, "/one")).isEqualTo(202);
             assertThat(gw.send(key, "/two")).isEqualTo(202);
             await().atMost(Duration.ofSeconds(5)).until(() -> up.countOk() == 1);
+
+            // /two is now waiting for a token: the in-flight marker must exist and expire by itself
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() -> {
+                Long ttl = gw.redis().getExpire("inflight:" + key);
+                assertThat(ttl).isNotNull().isGreaterThan(0).isLessThanOrEqualTo(120);
+            });
 
             gw.redis().delete("api_key:" + key); // key deleted in the management service
 

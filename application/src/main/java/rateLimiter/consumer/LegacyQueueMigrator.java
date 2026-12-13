@@ -59,7 +59,7 @@ public class LegacyQueueMigrator {
                 }
                 if (cfg == null) {
                     deadLetters.deadLetter(r, limitId, "API_KEY_DELETED", null, "api key no longer exists",
-                            clock.millis());
+                            null, clock.millis());
                 } else {
                     publisher.publish(r);
                 }

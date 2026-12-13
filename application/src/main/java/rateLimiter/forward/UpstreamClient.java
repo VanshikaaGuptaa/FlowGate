@@ -20,8 +20,10 @@ import rateLimiter.retry.ResponseClassifier.Classification;
 @Component
 public class UpstreamClient {
 
-    private record Response(int status, String retryAfter) {
+    private record Response(int status, String retryAfter, String body) {
     }
+
+    static final int MAX_BODY_BYTES = 2048;
 
     private final WebClient webClient;
     private final Clock clock;
@@ -36,6 +38,11 @@ public class UpstreamClient {
         this.hardTimeout = Duration.ofMillis(connectMs + responseMs + 5000);
     }
 
+    /** First {@value #MAX_BODY_BYTES} bytes of a response body, as text. */
+    static String head(byte[] b) {
+        return new String(b, 0, Math.min(b.length, MAX_BODY_BYTES), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     public Classification send(ThrottleRequest m) {
         try {
             URI uri = URI.create(m.getTargetUrl() + m.getPath());
@@ -46,11 +53,20 @@ public class UpstreamClient {
                     ? spec.contentType(MediaType.APPLICATION_JSON).bodyValue(body)
                     : spec;
             Response r = request
-                    .exchangeToMono(resp -> resp.releaseBody().thenReturn(new Response(
-                            resp.statusCode().value(), resp.headers().asHttpHeaders().getFirst("Retry-After"))))
+                    .exchangeToMono(resp -> {
+                        int status = resp.statusCode().value();
+                        String retryAfter = resp.headers().asHttpHeaders().getFirst("Retry-After");
+                        if (resp.statusCode().is2xxSuccessful()) {
+                            return resp.releaseBody().thenReturn(new Response(status, retryAfter, null));
+                        }
+                        // keep the start of the answer: it ends up in the dead-letter headers
+                        return resp.bodyToMono(byte[].class).defaultIfEmpty(new byte[0])
+                                .onErrorReturn(new byte[0])
+                                .map(b -> new Response(status, retryAfter, head(b)));
+                    })
                     .timeout(hardTimeout, Mono.error(new TimeoutException("no response within " + hardTimeout)))
                     .block();
-            return ResponseClassifier.classifyStatus(r.status(), r.retryAfter(), clock);
+            return ResponseClassifier.classifyStatus(r.status(), r.retryAfter(), clock).withBody(r.body());
         } catch (Exception e) {
             return ResponseClassifier.classifyException(e);
         }
