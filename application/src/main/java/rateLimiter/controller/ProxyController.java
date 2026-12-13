@@ -24,6 +24,7 @@ import rateLimiter.queue.KeyConfig;
 import rateLimiter.queue.KeyConfigRepository;
 import rateLimiter.queue.PublishFailedException;
 import rateLimiter.queue.QueueMetrics;
+import rateLimiter.report.RequestLog;
 import rateLimiter.service.RateLimiterService;
 import rateLimiter.service.ThrottlePublisher;
 
@@ -38,13 +39,14 @@ public class ProxyController {
     private final QueueMetrics metrics;
     private final RateLimiterService rateLimiter;
     private final ThrottlePublisher throttlePublisher;
+    private final RequestLog requestLog;
     private final int globalRps;
     private final String defaultTargetUrl;
     private final ObjectMapper objectMapper = new ObjectMapper().disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
 
     public ProxyController(RedisTemplate<String, Object> redis, KeyConfigRepository keyConfigs, QueueMetrics metrics,
             RateLimiterService rateLimiter,
-            ThrottlePublisher throttlePublisher,
+            ThrottlePublisher throttlePublisher, RequestLog requestLog,
             @Value("${flowgate.global-rps:500}") int globalRps,
             @Value("${flowgate.default-target-url:http://localhost:9000}") String defaultTargetUrl) {
         this.redis = redis;
@@ -52,6 +54,7 @@ public class ProxyController {
         this.metrics = metrics;
         this.rateLimiter = rateLimiter;
         this.throttlePublisher = throttlePublisher;
+        this.requestLog = requestLog;
         this.globalRps = globalRps;
         this.defaultTargetUrl = defaultTargetUrl;
     }
@@ -121,18 +124,24 @@ public class ProxyController {
         }
         metrics.incoming(apiKey, limitId);
 
+        ThrottleRequest queued = new ThrottleRequest(apiKey, limitId, method, targetUrl, path, bodyBytes,
+                System.currentTimeMillis());
+        queued.setRequestId(java.util.UUID.randomUUID().toString());
+        // Written before publishing so a fast worker can never be overtaken by this write.
+        requestLog.accepted(queued);
         try {
-            throttlePublisher.publish(new ThrottleRequest(apiKey, limitId, method, targetUrl, path, bodyBytes,
-                    System.currentTimeMillis()));
+            throttlePublisher.publish(queued);
         } catch (PublishFailedException e) {
             log.error("limitId={} attempt=0 could not queue request: {}", limitId, e.getMessage());
+            requestLog.discard(queued);
             metrics.release(apiKey, limitId);
             return ResponseEntity.status(503).header("Retry-After", "1")
                     .body(Map.of("error", "queue_unavailable", "message", "could not queue request, retry"));
         }
 
         return ResponseEntity.status(202)
-                .body(Map.of("status", "QUEUED", "message", "Request accepted and queued"));
+                .body(Map.of("status", "QUEUED", "requestId", queued.getRequestId(),
+                        "message", "Request accepted and queued"));
     }
 
     private static ResponseEntity<Map<String, String>> error(int status, String code, String message) {

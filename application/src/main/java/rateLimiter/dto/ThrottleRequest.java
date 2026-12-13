@@ -20,6 +20,7 @@ public class ThrottleRequest {
     private byte[] body;
     private Long enqueuedAt;
     private int attempts;
+    private String requestId;
 
     public ThrottleRequest() {
     }
@@ -49,6 +50,8 @@ public class ThrottleRequest {
     public void setBody(byte[] body) { this.body = body; }
     public Long getEnqueuedAt() { return enqueuedAt; }
     public void setEnqueuedAt(Long enqueuedAt) { this.enqueuedAt = enqueuedAt; }
+    public String getRequestId() { return requestId; }
+    public void setRequestId(String requestId) { this.requestId = requestId; }
     public int getAttempts() { return attempts; }
     public void setAttempts(int attempts) { this.attempts = attempts; }
 }

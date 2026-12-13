@@ -445,4 +445,80 @@ class FlowGateIntegrationTest {
             assertThat(gw.send(key, "/after")).isEqualTo(202);
         }
     }
+
+    // 5. Reports: what happened to each request ------------------------------------------------
+
+    private static String requestIdOf(String body) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"requestId\":\"([^\"]+)\"").matcher(body);
+        assertThat(m.find()).as("202 body has a requestId: " + body).isTrue();
+        return m.group(1);
+    }
+
+    @Test
+    void reportRecordsDeliveredRetriedAndFailedRequests() throws Exception {
+        AtomicInteger flaky = new AtomicInteger();
+        try (Gateway gw = gateway(Map.of());
+                Upstream up = new Upstream(r -> {
+                    if (r.getPath().equals("/flaky") && flaky.incrementAndGet() <= 2) {
+                        return GatewayHarness.status(503);
+                    }
+                    if (r.getPath().equals("/declined")) {
+                        return new okhttp3.mockwebserver.MockResponse().setResponseCode(402).setBody("card_declined");
+                    }
+                    return GatewayHarness.status(200);
+                })) {
+            String key = newKey();
+            gw.createKey(key, up.url(), 100, 100);
+            String ok = requestIdOf(gw.sendRaw(key, "/fine").body());
+            String retried = requestIdOf(gw.sendRaw(key, "/flaky").body());
+            String failed = requestIdOf(gw.sendRaw(key, "/declined").body());
+
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                assertThat(gw.redis().opsForHash().get("req:" + ok, "status")).isEqualTo("DELIVERED");
+                assertThat(gw.redis().opsForHash().get("req:" + retried, "status")).isEqualTo("DELIVERED");
+                assertThat(gw.redis().opsForHash().get("req:" + failed, "status")).isEqualTo("FAILED");
+            });
+            var h = gw.redis().opsForHash();
+            assertThat(h.get("req:" + ok, "attempts")).isEqualTo("1");
+            assertThat(h.get("req:" + ok, "lastStatus")).isEqualTo("200");
+            assertThat(h.get("req:" + ok, "routeId")).isEqualTo(key);
+            assertThat(h.get("req:" + ok, "apiKey")).isEqualTo(key);
+            assertThat(h.get("req:" + retried, "attempts")).as("2 failures + 1 success").isEqualTo("3");
+            assertThat(h.get("req:" + failed, "reason")).isEqualTo("UPSTREAM_REJECTED");
+            assertThat(h.get("req:" + failed, "lastStatus")).isEqualTo("402");
+            assertThat(h.get("req:" + failed, "lastBody")).isEqualTo("card_declined");
+            assertThat(h.get("req:" + failed, "attempts")).isEqualTo("1");
+
+            // the route's index lists all three, and every record expires
+            assertThat(gw.redis().opsForZSet().range("req_index:" + key, 0, -1)).containsExactlyInAnyOrder(ok,
+                    retried, failed);
+            assertThat(gw.redis().getExpire("req:" + ok)).isPositive();
+
+            // the caller can read the story of its own request, with one event per step
+            var resp = gw.requestStatus(key, retried);
+            assertThat(resp.statusCode()).isEqualTo(200);
+            assertThat(resp.body()).contains("\"status\":\"DELIVERED\"", "\"attempts\":3")
+                    .contains("ACCEPTED", "ATTEMPT_FAILED", "DELIVERED").contains("\"retryInMs\"");
+            assertThat(gw.requestStatus(key, failed).body()).contains("FAILED:UPSTREAM_REJECTED", "\"lastStatus\":402");
+        }
+    }
+
+    @Test
+    void requestStatusIsPrivateToTheKeyThatSentIt() throws Exception {
+        try (Gateway gw = gateway(Map.of()); Upstream up = new Upstream(r -> GatewayHarness.status(200))) {
+            String a = newKey();
+            String b = newKey();
+            gw.createKey(a, up.url(), 100, 100);
+            gw.createKey(b, up.url(), 100, 100);
+            String id = requestIdOf(gw.sendRaw(a, "/x").body());
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(
+                    () -> assertThat(gw.redis().opsForHash().get("req:" + id, "status")).isEqualTo("DELIVERED"));
+
+            assertThat(gw.requestStatus(a, id).statusCode()).isEqualTo(200);
+            assertThat(gw.requestStatus(b, id).statusCode()).as("other key").isEqualTo(404);
+            assertThat(gw.requestStatus(null, id).statusCode()).as("no key").isEqualTo(401);
+            assertThat(gw.requestStatus("nope", id).statusCode()).as("unknown key").isEqualTo(401);
+            assertThat(gw.requestStatus(a, "does-not-exist").statusCode()).isEqualTo(404);
+        }
+    }
 }

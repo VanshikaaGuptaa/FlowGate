@@ -40,6 +40,9 @@ flowgate:
   wait:                            # sleep-until-next-token is clamped to this range
     min-ms: 10
     max-ms: 1000
+  report:
+    retention-days: 7              # how long a request's history is kept for reports
+    max-per-route: 5000            # newest N requests kept per route
   retry:
     base-backoff-ms: 1000          # delay = random(0, min(max, base * 2^attempt))
     max-backoff-ms: 60000

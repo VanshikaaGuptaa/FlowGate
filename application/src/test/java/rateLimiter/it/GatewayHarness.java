@@ -93,6 +93,16 @@ final class GatewayHarness {
             return sendRaw(apiKey, path).statusCode();
         }
 
+        /** GET /proxy/requests/{id} as the given API key. */
+        HttpResponse<String> requestStatus(String apiKey, String requestId) throws IOException, InterruptedException {
+            HttpRequest.Builder b = HttpRequest.newBuilder(
+                    URI.create("http://127.0.0.1:" + port + "/proxy/requests/" + requestId)).GET();
+            if (apiKey != null) {
+                b.header("X-API-Key", apiKey);
+            }
+            return http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        }
+
         HttpResponse<String> sendRaw(String apiKey, String path) throws IOException, InterruptedException {
             HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/proxy"))
                     .header("X-API-Key", apiKey)

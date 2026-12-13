@@ -22,6 +22,7 @@ import rateLimiter.queue.KeyConfigRepository;
 import rateLimiter.queue.MessageCodec;
 import rateLimiter.queue.QueueMetrics;
 import rateLimiter.queue.PublishFailedException;
+import rateLimiter.report.RequestLog;
 import rateLimiter.retry.BackoffPolicy;
 import rateLimiter.retry.CircuitBreaker;
 import rateLimiter.retry.ResponseClassifier.Classification;
@@ -53,6 +54,7 @@ public class ThrottleConsumer {
     private final DeadLetterService deadLetters;
     private final MessageCodec codec;
     private final QueueMetrics metrics;
+    private final RequestLog requestLog;
     private final RedisTemplate<String, Object> redis;
     private final FlowgateProperties props;
     private final ShutdownFlag shutdown;
@@ -61,7 +63,7 @@ public class ThrottleConsumer {
 
     public ThrottleConsumer(KeyConfigRepository keys, RateLimiterService limiter, UpstreamClient upstream,
             CircuitBreaker circuit, BackoffPolicy backoff, DeadLetterService deadLetters, MessageCodec codec,
-            QueueMetrics metrics, RedisTemplate<String, Object> redis, FlowgateProperties props, ShutdownFlag shutdown, Clock clock) {
+            QueueMetrics metrics, RequestLog requestLog, RedisTemplate<String, Object> redis, FlowgateProperties props, ShutdownFlag shutdown, Clock clock) {
         this.keys = keys;
         this.limiter = limiter;
         this.upstream = upstream;
@@ -70,6 +72,7 @@ public class ThrottleConsumer {
         this.deadLetters = deadLetters;
         this.codec = codec;
         this.metrics = metrics;
+        this.requestLog = requestLog;
         this.redis = redis;
         this.props = props;
         this.shutdown = shutdown;
@@ -117,6 +120,11 @@ public class ThrottleConsumer {
             limitId = req.getLimitId() != null ? req.getLimitId() : req.getApiKey();
         }
         req.setLimitId(limitId);
+        if (req.getRequestId() == null || req.getRequestId().isBlank()) {
+            // queued by an older gateway: give it an id so it shows up in reports from now on
+            req.setRequestId(UUID.randomUUID().toString());
+            requestLog.accepted(req);
+        }
 
         try {
             touchInflight(limitId);
@@ -163,11 +171,11 @@ public class ThrottleConsumer {
 
             KeyConfig cfg = keys.find(apiKey);
             if (cfg == null) {
-                deadLetter(req, limitId, "API_KEY_DELETED", null, "api key no longer exists", null);
+                deadLetter(req, limitId, "API_KEY_DELETED", null, "api key no longer exists", null, false);
                 return;
             }
             if (!cfg.usable()) {
-                deadLetter(req, limitId, "INVALID_KEY_CONFIG", null, "capacity/refillRate missing or invalid", null);
+                deadLetter(req, limitId, "INVALID_KEY_CONFIG", null, "capacity/refillRate missing or invalid", null, false);
                 return;
             }
 
@@ -196,6 +204,7 @@ public class ThrottleConsumer {
             switch (c.outcome()) {
                 case SUCCESS -> {
                     circuit.recordSuccess(limitId);
+                    requestLog.delivered(req, attemptNo, c.status());
                     log.info("limitId={} attempt={} delivered {} {}{} -> {}", limitId, attemptNo, req.getMethod(),
                             req.getTargetUrl(), req.getPath(), c.status());
                     return;
@@ -206,11 +215,11 @@ public class ThrottleConsumer {
                     circuit.recordSuccess(limitId);
                     log.warn("limitId={} attempt={} upstream rejected {} {}{} with {}; dead-lettering, not retrying",
                             limitId, attemptNo, req.getMethod(), req.getTargetUrl(), req.getPath(), c.status());
-                    deadLetter(req, limitId, "UPSTREAM_REJECTED", c.status(), c.error(), c.body());
+                    deadLetter(req, limitId, "UPSTREAM_REJECTED", c.status(), c.error(), c.body(), true);
                     return;
                 }
                 case INVALID -> {
-                    deadLetter(req, limitId, "INVALID_REQUEST", null, c.error(), null);
+                    deadLetter(req, limitId, "INVALID_REQUEST", null, c.error(), null, true);
                     return;
                 }
                 case RETRYABLE -> {
@@ -222,11 +231,12 @@ public class ThrottleConsumer {
                     if (age > maxAge) {
                         log.warn("limitId={} attempt={} giving up: next attempt would be at age {} ms > max {} ms",
                                 limitId, attemptNo, age, maxAge);
-                        deadLetter(req, limitId, "MAX_AGE_EXCEEDED", c.status(), c.error(), c.body());
+                        deadLetter(req, limitId, "MAX_AGE_EXCEEDED", c.status(), c.error(), c.body(), true);
                         return;
                     }
                     log.warn("limitId={} attempt={} failed ({}); retrying in {} ms", limitId, attemptNo,
                             c.error(), delay);
+                    requestLog.attemptFailed(req, attemptNo, c.status(), c.error(), delay);
                     sleep(delay, limitId);
                 }
             }
@@ -262,7 +272,7 @@ public class ThrottleConsumer {
     }
 
     private void deadLetter(ThrottleRequest req, String limitId, String reason, Integer status, String error,
-            String body)
+            String body, boolean attempted)
             throws InterruptedException {
         while (true) {
             try {
@@ -274,6 +284,7 @@ public class ThrottleConsumer {
                 sleep(2000, limitId);
             }
         }
+        requestLog.failed(req, reason, status, error, body, attempted);
         try {
             redis.opsForValue().increment("metrics:failed:" + limitId);
         } catch (Exception e) {
