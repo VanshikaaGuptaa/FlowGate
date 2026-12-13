@@ -10,6 +10,16 @@ import org.springframework.stereotype.Service;
 @Service
 public class RateLimiterService {
 
+    /**
+     * Result of one token-bucket attempt.
+     *
+     * @param allowed       a token was taken
+     * @param tokensLeft    whole tokens left after this call
+     * @param waitMs        when not allowed: milliseconds until the next token exists (0 when allowed)
+     */
+    public record Decision(boolean allowed, long tokensLeft, long waitMs) {
+    }
+
     private final RedisTemplate<String, Object> redisTemplate;
     private final DefaultRedisScript<List> rateLimiterScript;
     private final DefaultRedisScript<Long> globalCounterScript;
@@ -22,15 +32,27 @@ public class RateLimiterService {
         this.globalCounterScript = globalCounterScript;
     }
 
-    public boolean isAllowed(String apiKey, double capacity, double refillRate) {
+    /** Take a token from the bucket {@code rate_limit:<limitId>} if there is one. */
+    public Decision tryAcquire(String limitId, double capacity, double refillRate) {
         List<?> result = redisTemplate.execute(
                 rateLimiterScript,
-                Collections.singletonList("rate_limit:" + apiKey),
+                Collections.singletonList("rate_limit:" + limitId),
                 String.valueOf(capacity),
                 String.valueOf(refillRate),
                 String.valueOf(System.currentTimeMillis()));
-        return result != null && !result.isEmpty()
-                && result.get(0) instanceof Number n && n.longValue() == 1L;
+        if (result == null || result.isEmpty()) {
+            throw new IllegalStateException("rate limiter script returned nothing");
+        }
+        boolean allowed = num(result, 0) == 1L;
+        return new Decision(allowed, num(result, 1), allowed ? 0 : num(result, 2));
+    }
+
+    public boolean isAllowed(String limitId, double capacity, double refillRate) {
+        return tryAcquire(limitId, capacity, refillRate).allowed();
+    }
+
+    private static long num(List<?> list, int i) {
+        return list.size() > i && list.get(i) instanceof Number n ? n.longValue() : 0L;
     }
 
     /** Atomic per-second global counter (INCR + EXPIRE in one Lua call). */

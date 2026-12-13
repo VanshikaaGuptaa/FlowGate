@@ -32,15 +32,21 @@ public class LuaConfig {
                 tokens = math.min(capacity, tokens + elapsed * refillRate)
 
                 local allowed = 0
+                local waitMs = 0
                 if tokens >= 1 then
                     tokens = tokens - 1
                     allowed = 1
+                elseif refillRate > 0 then
+                    -- milliseconds until one whole token is available
+                    waitMs = math.ceil((1 - tokens) / refillRate * 1000)
+                else
+                    waitMs = 3600000
                 end
 
                 redis.call("HMSET", key, "tokens", tostring(tokens), "lastRefillTime", now)
                 redis.call("EXPIRE", key, 3600)
 
-                return { allowed, math.floor(tokens) }
+                return { allowed, math.floor(tokens), waitMs }
                 """);
         return script;
     }
