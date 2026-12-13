@@ -176,6 +176,44 @@ All numbers above are configurable under `flowgate.*` in `application/src/main/r
 
 ---
 
+## 📄 Reports: what happened to my requests
+
+`202` only means "accepted". The gateway keeps a short history of every accepted request so you can see
+whether it was delivered, how many attempts it took, and why it failed.
+
+**Status of a request:** `QUEUED` (waiting its turn) → `RETRYING` (an attempt failed, another is
+scheduled) → `DELIVERED` (your server accepted it) or `FAILED` (it will never be delivered; the reason is
+one of `UPSTREAM_REJECTED`, `MAX_AGE_EXCEEDED`, `API_KEY_DELETED`, `INVALID_REQUEST`,
+`INVALID_KEY_CONFIG`). Every attempt is recorded with its time, HTTP status and the wait before the next try.
+
+**In the dashboard:** open a route and click **📄 Report**. You get totals, success rate, how long requests
+took from accepted to delivered (median, 95th percentile, slowest), a timeline, the reasons requests
+failed, a breakdown by API key, and a filterable list (status, key, path or request id). Click a request
+for its full timeline and the start of your server's last response. **Export CSV** downloads the list.
+
+**From your own code:** ask about one request with the key that sent it.
+```http
+GET /proxy/requests/<requestId>
+X-API-Key: <the key that sent it>
+```
+```json
+{"requestId":"…","status":"DELIVERED","attempts":3,"lastStatus":200,
+ "events":[{"type":"ACCEPTED"},{"type":"ATTEMPT_FAILED","attempt":1,"status":503,"retryInMs":855},
+           {"type":"ATTEMPT_FAILED","attempt":2,"status":503,"retryInMs":1922},
+           {"type":"DELIVERED","attempt":3,"status":200}]}
+```
+A key sees only its own requests (anything else is `404`).
+
+**What is stored, and for how long:** per request only the method, path, timestamps, status, attempt
+history and a short piece (500 characters) of the last error or response body; never the request body or
+headers. Records expire after `flowgate.report.retention-days` (default 7) and each route keeps at most
+`flowgate.report.max-per-route` (default 5000) newest requests, so a very busy route's report covers a
+shorter time than 7 days. The history lives in Redis (`req:<id>`, `req_events:<id>`, `req_index:<routeId>`);
+losing Redis loses reports, not requests. A request the gateway rejects at the door (`401`, `429`,
+`503`) is not recorded, because it was never accepted.
+
+---
+
 ## 🛠️ What You Need
 
 | Tool | Purpose |
@@ -290,8 +328,9 @@ Content-Type: application/json
 ### Response
 ```
 202 Accepted
-Request accepted and queued -> POST http://localhost:9000/orders
+{"status":"QUEUED","requestId":"5201e2e0-f7bb-4df3-8605-cd482982cfb2","message":"Request accepted and queued"}
 ```
+Keep the `requestId`: it is how you find out later what happened to the request (see Reports below).
 
 ---
 
@@ -334,6 +373,7 @@ python load_test.py
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/proxy` | Send a proxied request. Requires `X-API-Key` header + JSON body with `path`. |
+| `GET` | `/proxy/requests/{requestId}` | What happened to a request you sent. Requires the `X-API-Key` that sent it. |
 | `POST` | `/rate-limit/check?key=X&capacity=10&refillRate=1` | Take a token from bucket `rate_limit:X` if there is one. Returns `{"allowed": true, "tokensLeft": 9}`, or `{"allowed": false, "tokensLeft": 0, "retryAfterMs": 750}` (time until the next token). Uses the same bucket as real traffic. |
 
 ### Management API — `UserRateLimiter` (port 8081)
@@ -347,6 +387,9 @@ python load_test.py
 | `DELETE` | `/routes/{id}?deleteKeys=true` | Delete a route. Without `deleteKeys=true` it refuses (409) while the route still has keys |
 | `POST` | `/routes/{id}/keys` | Create an API key under a route: `name`, optional `queueCap` |
 | `DELETE` | `/routes/{id}/keys/{keyId}` | Delete a key. Its queued requests are dead-lettered (`API_KEY_DELETED`) |
+| `GET` | `/routes/{id}/report?window=1h\|24h\|7d` | Totals, success rate, latency, failure reasons, per-key breakdown and timeline for a route |
+| `GET` | `/routes/{id}/requests?status=&keyId=&q=&limit=&before=` | One page of the route's requests, newest first (`status` = `DELIVERED`, `FAILED`, `PENDING` or `QUEUED`/`RETRYING`; pass the previous page's `nextBefore` as `before`) |
+| `GET` | `/routes/{id}/requests/{requestId}` | One request with every attempt |
 | `POST` / `GET` | `/apis` | Older one-API-one-key calls, kept for compatibility (each API is a route with one key) |
 | WebSocket | `/ws/metrics/{apiKey}` and `/ws/metrics/route/{routeId}` | Live per-second numbers for one key, or for the whole route |
 
