@@ -34,17 +34,39 @@ Imagine 100 people try to hit your API at once. Without a gatekeeper, your serve
    │  POST /proxy  +  X-API-Key header  +  JSON body { path, method, data }
    ▼
 [FlowGate Gateway :8080]
-   ├─ Global rate limit check (50 req/sec) → 503 if over
-   ├─ Validate API key (Redis)             → 401 if unknown
-   ├─ Push to RabbitMQ queue              → return 202 immediately
+   ├─ Validate API key (Redis)                     → 401 if unknown
+   ├─ Global rate limit check (FLOWGATE_GLOBAL_RPS) → 503 if over
+   ├─ Publish to the key's own RabbitMQ queue
+   │    and wait for the broker's confirmation      → 202 (or 503 "could not queue request, retry")
    ▼
-[ThrottleConsumer Worker]
-   ├─ Reads capacity + refillRate from Redis
-   ├─ Waits for a token (token bucket, Lua script)
-   └─ Forwards real request to backend
+[RabbitMQ]   exchange flowgate.exchange
+   ├─ queue flowgate.q.<limitId>   (one per rate limit, durable, ordered)
+   ├─ queue flowgate.q.<limitId>
+   └─ queue flowgate.dlq           (requests that could not be delivered)
+   ▼
+[One worker per queue]   (waiting in one queue never slows another)
+   ├─ Takes a token from the bucket rate_limit:<limitId>
+   ├─ Forwards the request to the key's targetUrl
+   └─ Success / permanent error → done.  Temporary error → wait and retry the same request.
    ▼
 [Your Backend :9000]
 ```
+
+**Limit id.** Every API key belongs to a *limit*. Today each key is its own limit
+(`limitId == apiKey`); an optional `limitId` field in the Redis hash `api_key:<key>` lets several keys
+share one queue and one token bucket later. The queue, the bucket (`rate_limit:<limitId>`) and the
+circuit state (`circuit:<limitId>`) are all keyed by the limit id.
+
+**Queues.** Queues are created the first time something is published to them. Each is a durable quorum
+queue with *single active consumer*: if you run several gateway instances (`docker compose up --scale
+proxy=3`), only one of them reads a given queue at a time, which keeps requests in order and gives
+automatic failover. Every 10 seconds each gateway scans Redis (`SCAN api_key:*`) so that keys created
+through the management service, or seen first by another instance, get a consumer. When a key has been
+deleted **and** its queue is empty, the consumer and the queue are removed. A queue that still holds
+messages is never deleted; those messages are dead-lettered with reason `API_KEY_DELETED`.
+
+**Old queue.** `throttle.queue.v2` (the pre-upgrade shared queue) is still drained: every message in it is
+moved to its per-limit queue. This can be removed in a later release.
 
 ---
 
@@ -69,9 +91,70 @@ FlowGate/
 - If exceeded → `503 Service Unavailable` (before even checking the API key)
 
 ### 🪣 Per-Key Token Bucket
-- Each API key has its own bucket of tokens
-- Each request consumes 1 token; tokens refill at `refillRate` per second
-- If bucket is empty, the worker waits until a token is available — no request is dropped
+- Each limit has its own bucket of tokens in Redis (`rate_limit:<limitId>`), described by `capacity`
+  and `refillRate` in the key's `api_key:<key>` hash
+- Each attempt to call your backend consumes 1 token; tokens refill at `refillRate` per second
+- If the bucket is empty, the worker asks Redis exactly when the next token will exist and sleeps until
+  then (at least 10 ms, at most 1 s per sleep). It does not poll, and no request is dropped
+- Retries take a token too, so a failing backend is never hit faster than the limit allows
+- The bucket check is one atomic Lua script that returns `{allowed, tokensLeft, waitMs}`
+
+---
+
+## 🔁 Retries & failures
+
+FlowGate's promise is that a request you got a `202` for is not lost just because your backend was
+having a bad moment. Think of a shop sending payment calls through FlowGate: if the payment provider
+returns an error or rate-limits you, the customer's payment is retried, not forgotten.
+
+**What counts as a failure?**
+
+| Backend answer | What FlowGate does |
+|---|---|
+| `2xx` | Done. |
+| `4xx` (except 408, 425, 429), e.g. `400`, `402`, `404` | Done, **not retried**. A declined payment is an answer, not a failure. It is logged. |
+| `408`, `425`, `429`, any `5xx` | Retried. |
+| Timeout, connection refused or reset, DNS failure | Retried. |
+
+**How does it retry?** The request stays at the front of its queue and is retried there, so requests for
+the same limit are never reordered, and other limits keep flowing. The wait before each retry is random
+between 0 and `min(60 s, 1 s × 2^attempt)` ("exponential backoff with full jitter", so many failing
+requests do not hammer the backend in step). If the backend sends a `Retry-After` header with a 429 or
+503 (seconds or a date), FlowGate waits at least that long, plus up to 1 second.
+
+**Pausing a struggling backend.** After 5 failures in a row, the whole limit is paused (state `OPEN` in
+the Redis hash `circuit:<limitId>`): 5 s at first, doubling up to 5 min. When the pause ends, one request
+is sent as a test. If it works, everything resumes; if not, the pause gets longer. A `429` pauses the
+limit straight away for the `Retry-After` time.
+
+**When does it give up?** When the next attempt would be more than one hour after the request was
+accepted (`flowgate.retry.max-age-seconds`; override per key with a `maxRetryAgeSeconds` field in
+`api_key:<key>`), or when the key was deleted. The request is then moved to the dead-letter queue
+`flowgate.dlq` with headers `x-api-key`, `x-limit-id`, `x-reason` (`MAX_AGE_EXCEEDED`, `API_KEY_DELETED`,
+`INVALID_REQUEST`, ...), `x-attempts`, `x-last-status`, `x-last-error`, `x-enqueued-at`, `x-failed-at`,
+and the counter `metrics:failed:<limitId>` goes up. Nothing reads that queue yet; it is the list a future
+dashboard can show and replay from.
+
+**Restarts.** A request is only removed from RabbitMQ after it was delivered, rejected or dead-lettered.
+If a gateway stops or crashes while a request is waiting or retrying, RabbitMQ hands it to a gateway again.
+In the rare case of a crash between a successful delivery and the acknowledgement, the backend may
+see the request twice (at-least-once delivery), so make your backend tolerate repeats for the same payment.
+
+**Try it with docker compose.** The `demo` container has two misbehaving endpoints. Create an API key whose
+target URL is `http://demo:9000`, then send:
+
+```bash
+# 503 for the first 3 calls, then 200 (use a new id for a fresh run)
+curl -X POST http://localhost:3000/proxy -H "X-API-Key: <key>" -H "Content-Type: application/json"      -d '{"path":"/flaky?failures=3&id=run1","method":"POST","data":{"order":1}}'
+
+# 429 with Retry-After: 5, once, then 200
+curl -X POST http://localhost:3000/proxy -H "X-API-Key: <key>" -H "Content-Type: application/json"      -d '{"path":"/ratelimited?retryAfter=5&times=1&id=run1","method":"POST"}'
+```
+
+Watch the retries with `docker compose logs -f proxy demo` and the dead-letter queue in the RabbitMQ UI
+(`http://localhost:15672`, queue `flowgate.dlq`).
+
+All numbers above are configurable under `flowgate.*` in `application/src/main/resources/application.yml`.
 
 ---
 
