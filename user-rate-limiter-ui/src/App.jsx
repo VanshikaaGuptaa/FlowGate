@@ -1,18 +1,13 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import MetricsPage from "./pages/MetricsPage";
 import LandingPage from "./pages/LandingPage";
 
 function App() {
-  const [authenticated, setAuthenticated] = useState(false);
+  const [authenticated, setAuthenticated] = useState(() => !!localStorage.getItem("token"));
   const [selectedApi, setSelectedApi] = useState(null);
   const [showLogin, setShowLogin] = useState(false);
-
-  useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (token) setAuthenticated(true);
-  }, []);
 
   const handleLogout = () => {
     localStorage.removeItem("token");

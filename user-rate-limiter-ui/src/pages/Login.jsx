@@ -364,8 +364,10 @@ const canvasRef = useRef(null);
       const res = await login(loginEmail, loginPassword);
       localStorage.setItem("token", res.data.token);
       onSuccess();
-    } catch {
-      setLoginError("Invalid email or password.");
+    } catch (err) {
+      setLoginError(err.response?.status === 429
+        ? (err.response.data?.message || "Too many attempts. Try again later.")
+        : "Invalid email or password.");
     } finally {
       setLoginLoading(false);
     }
@@ -381,7 +383,7 @@ const canvasRef = useRef(null);
       setRegSuccess("OTP sent! Check your inbox.");
       setRegStep(1);
     } catch (err) {
-      setRegError(err.response?.data?.error || "Failed to send OTP. Try again.");
+      setRegError(err.response?.data?.message || "Failed to send OTP. Try again.");
     } finally {
       setRegLoading(false);
     }
@@ -398,7 +400,7 @@ const canvasRef = useRef(null);
   // ── register step 3: create account ──────────────────────────────────────
   const handleCreateAccount = async () => {
     if (!regPassword) { setRegError("Please enter a password."); return; }
-    if (regPassword.length < 6) { setRegError("Password must be at least 6 characters."); return; }
+    if (regPassword.length < 8) { setRegError("Password must be at least 8 characters."); return; }
     if (regPassword !== regConfirm) { setRegError("Passwords do not match."); return; }
     try {
       setRegLoading(true); setRegError("");
@@ -406,8 +408,8 @@ const canvasRef = useRef(null);
       localStorage.setItem("token", res.data.token);
       onSuccess();
     } catch (err) {
-      setRegError(err.response?.data?.error || "Invalid or expired OTP. Please start over.");
-      if (err.response?.data?.error?.toLowerCase().includes("otp")) {
+      setRegError(err.response?.data?.message || "Invalid or expired OTP. Please start over.");
+      if (err.response?.data?.error === "invalid_otp") {
         setRegStep(0); // restart if OTP itself is bad
       }
     } finally {

@@ -1,7 +1,13 @@
 # FlowGate root .gitignore
 .env
 *.env.local
+node_modules/
+target/
+dist/
+*.log
 
-# OS
+# OS / IDE
 .DS_Store
 Thumbs.db
+.idea/
+.vscode/

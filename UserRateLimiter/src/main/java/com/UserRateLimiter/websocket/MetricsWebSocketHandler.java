@@ -7,7 +7,9 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
-import java.io.IOException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -17,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 
 @Component
 public class MetricsWebSocketHandler extends TextWebSocketHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(MetricsWebSocketHandler.class);
 
     private final RedisTemplate<String, String> redisTemplate;
     private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(4);
@@ -29,9 +33,10 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
         String path = session.getUri().getPath();
-        String apiKey = path.substring(path.lastIndexOf('/') + 1);
+        String id = path.substring(path.lastIndexOf('/') + 1);
+        boolean routeMode = path.contains("/ws/metrics/route/") || path.contains("/metrics/route/");
 
-        System.out.println("WebSocket metrics connection established for API key: " + apiKey);
+        log.debug("WebSocket metrics connection established for {} {}", routeMode ? "route" : "API key", id);
 
         ScheduledFuture<?> future = executor.scheduleAtFixedRate(() -> {
             if (!session.isOpen()) {
@@ -43,25 +48,44 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
                 long currentSec = System.currentTimeMillis() / 1000;
                 long targetSec = currentSec - 1; // completed second
 
-                // Fetch capacity and refillRate
-                String capStr = (String) redisTemplate.opsForHash().get("api_key:" + apiKey, "capacity");
-                String refillStr = (String) redisTemplate.opsForHash().get("api_key:" + apiKey, "refillRate");
+                // Resolve which limit (queue + bucket) this id belongs to, and its rate.
+                Map<Object, Object> keyHash = routeMode ? Map.of()
+                        : redisTemplate.opsForHash().entries("api_key:" + id);
+                String limitId;
+                Map<Object, Object> rateHash;
+                if (routeMode) {
+                    limitId = id;
+                    rateHash = redisTemplate.opsForHash().entries("route:" + id);
+                } else if (keyHash.get("routeId") != null) {
+                    limitId = keyHash.get("routeId").toString();
+                    rateHash = redisTemplate.opsForHash().entries("route:" + limitId);
+                } else { // key created before routes existed
+                    Object legacyLimit = keyHash.get("limitId");
+                    limitId = legacyLimit != null ? legacyLimit.toString() : id;
+                    rateHash = keyHash;
+                }
 
+                String capStr = (String) rateHash.get("capacity");
+                String refillStr = (String) rateHash.get("refillRate");
                 double capacity = capStr != null ? Double.parseDouble(capStr) : 10.0;
                 double refillRate = refillStr != null ? Double.parseDouble(refillStr) : 1.0;
 
-                // Fetch current metrics
-                String incomingVal = redisTemplate.opsForValue().get("metrics:incoming:" + apiKey + ":" + targetSec);
+                // Per-second counters: the key's own, or the route's totals
+                String inKey = routeMode ? "metrics:route-in:" + id : "metrics:incoming:" + id;
+                String outKey = routeMode ? "metrics:route-out:" + id : "metrics:outgoing:" + id;
+                String depthKey = routeMode ? "route_depth:" + id : "queue_depth:" + id;
+
+                String incomingVal = redisTemplate.opsForValue().get(inKey + ":" + targetSec);
                 int incoming = incomingVal != null ? Integer.parseInt(incomingVal) : 0;
 
-                String outgoingVal = redisTemplate.opsForValue().get("metrics:outgoing:" + apiKey + ":" + targetSec);
+                String outgoingVal = redisTemplate.opsForValue().get(outKey + ":" + targetSec);
                 int outgoing = outgoingVal != null ? Integer.parseInt(outgoingVal) : 0;
 
-                String depthVal = redisTemplate.opsForValue().get("queue_depth:" + apiKey);
+                String depthVal = redisTemplate.opsForValue().get(depthKey);
                 int queueDepth = depthVal != null ? Math.max(0, Integer.parseInt(depthVal)) : 0;
 
-                String tokensVal = (String) redisTemplate.opsForHash().get("rate_limit:" + apiKey, "tokens");
-                String lastRefillStr = (String) redisTemplate.opsForHash().get("rate_limit:" + apiKey, "lastRefillTime");
+                String tokensVal = (String) redisTemplate.opsForHash().get("rate_limit:" + limitId, "tokens");
+                String lastRefillStr = (String) redisTemplate.opsForHash().get("rate_limit:" + limitId, "lastRefillTime");
 
                 double tokens;
                 if (tokensVal == null || lastRefillStr == null) {
@@ -94,7 +118,7 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
                 session.sendMessage(new TextMessage(json));
 
             } catch (Exception e) {
-                System.err.println("Error sending metrics to WS client: " + e.getMessage());
+                log.warn("Error sending metrics to WS client: {}", e.getMessage());
             }
         }, 0, 1000, TimeUnit.MILLISECONDS);
 
@@ -103,7 +127,7 @@ public class MetricsWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
-        System.out.println("WebSocket metrics connection closed: " + session.getId());
+        log.debug("WebSocket metrics connection closed: {}", session.getId());
         cancelTask(session.getId());
     }
 

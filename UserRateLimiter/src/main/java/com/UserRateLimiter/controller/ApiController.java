@@ -3,7 +3,6 @@ package com.UserRateLimiter.controller;
 import java.util.List;
 import java.util.Map;
 
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,13 +19,6 @@ import com.UserRateLimiter.payload.CreateApiRequest;
 
 @RestController
 @RequestMapping("/apis")
-@CrossOrigin(origins = {"http://localhost:5173",
-    "http://localhost:3000",
-    "http://flowgate.website",
-    "https://flowgate.website",
-    "http://www.flowgate.website",
-    "https://www.flowgate.website",
-    "https://ec2-18-207-124-88.compute-1.amazonaws.com"}, maxAge = 3600)
 public class ApiController {
 
     private final ApiService apiService;
@@ -35,20 +27,22 @@ public class ApiController {
         this.apiService = apiService;
     }
 
+    /** Legacy: creates a route with a single key. Prefer POST /routes. */
     @PostMapping
-    public ApiDefinition create(@RequestBody CreateApiRequest req) {
+    public Map<String, Object> create(@RequestBody CreateApiRequest req) {
 
         String email = (String) SecurityContextHolder
                 .getContext()
                 .getAuthentication()
                 .getPrincipal();
 
-        return apiService.createApi(
+        ApiDefinition api = apiService.createApi(
                 email,
                 req.getName(),
                 req.getTargetUrl(),
                 req.getCapacity(),
                 req.getRefillRate());
+        return Map.of("id", api.getId(), "name", api.getName(), "apiKey", api.getApiKey());
     }
 
     @GetMapping
@@ -73,13 +67,16 @@ public class ApiController {
                 status = "ACTIVE";
             }
 
+            // the route owns target and rate; the key's own columns are legacy
+            var route = api.getRoute();
+            String target = route != null ? route.getTargetUrl() : api.getTargetUrl();
             return Map.<String, Object>of(
                     "id", api.getId(),
                     "name", api.getName(),
-                    "targetUrl", api.getTargetUrl() != null ? api.getTargetUrl() : "",
+                    "targetUrl", target != null ? target : "",
                     "apiKey", api.getApiKey(),
-                    "capacity", api.getCapacity(),
-                    "refillRate", api.getRefillRate(),
+                    "capacity", route != null ? route.getCapacity() : api.getCapacity(),
+                    "refillRate", route != null ? route.getRefillRate() : api.getRefillRate(),
                     "status", status);
         }).toList();
     }

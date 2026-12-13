@@ -1,0 +1,18 @@
+# Dev conveniences, applied automatically by "docker compose up".
+# Use "docker compose -f docker-compose.yml up" to run without them.
+services:
+  rabbitmq:
+    ports:
+      - "15672:15672"   # RabbitMQ management UI  http://localhost:15672
+  mailpit:
+    ports:
+      - "8025:8025"     # Mailpit web UI / API    http://localhost:8025
+  backend:
+    ports:
+      - "8000:8000"     # management API (direct)
+  demo:
+    ports:
+      - "9000:9000"     # payment simulator (/sim/*)
+  demo-backup:
+    ports:
+      - "9001:9000"     # backup simulator (/sim/*)

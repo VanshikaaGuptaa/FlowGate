@@ -12,6 +12,8 @@ export default function MetricsPage({ api, onBack }) {
   });
   const [connectionStatus, setConnectionStatus] = useState("Connecting...");
   const wsRef = useRef(null);
+  // a route's page shows the totals of all its keys; a key's page shows only that key
+  const wsId = api.routeMode ? `route/${api.routeId}` : api.apiKey;
   const [scriptTab, setScriptTab] = useState("powershell");
 
   const targetProxyUrl = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
@@ -31,6 +33,7 @@ export default function MetricsPage({ api, onBack }) {
       capacity: initialCapacity,
       refillRate: initialRefill,
     }));
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setMetricsHistory(dummyPoints);
   }, [api]);
 
@@ -48,7 +51,7 @@ export default function MetricsPage({ api, onBack }) {
       wsBaseURL = wsBaseURL.replace(/^http/, "ws");
     }
 
-    const wsURL = `${wsBaseURL}/ws/metrics/${api.apiKey}`;
+    const wsURL = `${wsBaseURL}/ws/metrics/${wsId}`;
 
     console.log("Connecting to WebSocket:", wsURL);
     const ws = new WebSocket(wsURL);
@@ -89,9 +92,10 @@ export default function MetricsPage({ api, onBack }) {
         wsRef.current.close();
       }
     };
-  }, [api.apiKey]);
+  }, [wsId]);
 
   // Helper to render beautiful SVG paths with gradient fills
+  // eslint-disable-next-line no-unused-vars
   const renderSvgChart = (dataKey, strokeColor, fillColor, minVal = 0, defaultMax = 10) => {
     const width = 800;
     const height = 180;
@@ -269,7 +273,7 @@ export default function MetricsPage({ api, onBack }) {
             
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
               <div>
-                <span className="text-xs font-bold text-indigo-400 uppercase tracking-widest">Active Pipeline</span>
+                <span className="text-xs font-bold text-indigo-400 uppercase tracking-widest">{api.routeMode ? "Route (all keys)" : "Active Pipeline"}</span>
                 <h1 className="text-2xl sm:text-3xl font-extrabold text-white mt-1">
                   {api.name}
                 </h1>
@@ -278,7 +282,11 @@ export default function MetricsPage({ api, onBack }) {
                 </p>
               </div>
               <div className="bg-slate-800/80 backdrop-blur rounded-xl p-3 border border-slate-700 text-xs font-mono space-y-1 w-full sm:w-auto">
-                <p className="text-slate-400">API Key: <span className="text-indigo-300 break-all select-all">{api.apiKey}</span></p>
+                {api.routeMode ? (
+                  <p className="text-slate-400">Totals for every key on this route</p>
+                ) : (
+                  <p className="text-slate-400">API Key: <span className="text-indigo-300 break-all select-all">{api.apiKey}</span></p>
+                )}
                 <p className="text-slate-400">Proxy Target: <span className="text-emerald-400">POST /proxy</span></p>
               </div>
             </div>
@@ -464,7 +472,7 @@ export default function MetricsPage({ api, onBack }) {
                                 -ContentType "application/json"
       Write-Output "Request \${reqId}: Queued - \${resp}"
     } catch {
-      \$err = \$_.Exception.Message
+      $err = $_.Exception.Message
       Write-Output "Request \${reqId}: Failed - \${err}"
     }
   } -ArgumentList $id
@@ -491,7 +499,7 @@ export default function MetricsPage({ api, onBack }) {
                                 -ContentType "application/json"
       Write-Output "Request \${reqId}: Queued - \${resp}"
     } catch {
-      \$err = \$_.Exception.Message
+      $err = $_.Exception.Message
       Write-Output "Request \${reqId}: Failed - \${err}"
     }
   } -ArgumentList $id

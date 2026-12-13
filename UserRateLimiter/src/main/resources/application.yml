@@ -2,6 +2,8 @@ server:
   port: 8000
 
 spring:
+  application:
+    name: user-rate-limiter
   datasource:
     url: jdbc:mysql://${DB_HOST:localhost}:3306/${DB_NAME:ratelimiter}
     username: ${DB_USER:root}
@@ -10,25 +12,42 @@ spring:
     hibernate:
       ddl-auto: update
     show-sql: false
-    properties:
-      hibernate:
-        format_sql: false
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: 6379
   mail:
-    host: smtp.gmail.com
-    port: 587
-    username: ${MAIL_USERNAME:your@gmail.com}
-    password: ${MAIL_PASSWORD:your-app-password}
+    host: ${MAIL_HOST:smtp.gmail.com}
+    port: ${MAIL_PORT:587}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
     properties:
       mail:
         smtp:
-          auth: true
+          auth: ${MAIL_SMTP_AUTH:true}
           starttls:
-            enable: true
+            enable: ${MAIL_STARTTLS:true}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+  health:
+    mail:
+      enabled: false
 
 jwt:
-  secret: ${JWT_SECRET:9d8V8fJv4cKxZ4xqQx+H5Yp8Yz3L5X3e2Q6gKk2X9Y0=}
+  # No default on purpose: the service refuses to start without JWT_SECRET (>= 32 bytes).
+  secret: ${JWT_SECRET:}
   expiry: ${JWT_EXPIRY:86400000}
+
+flowgate:
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+  mail:
+    from: ${MAIL_FROM:no-reply@flowgate.local}
+    dev-mode: ${MAIL_DEV_MODE:false}
