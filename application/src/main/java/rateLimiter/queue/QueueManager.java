@@ -68,9 +68,12 @@ public class QueueManager {
         return admin.getQueueInfo(queueName(limitId));
     }
 
-    /** Deletes the queue only if the broker agrees it is empty. */
-    public void deleteIfEmpty(String limitId) {
-        admin.deleteQueue(queueName(limitId), false, true);
+    /**
+     * Deletes the queue. The caller has already checked that it is empty: quorum queues do not
+     * support the broker-side "if-empty" condition.
+     */
+    public void delete(String limitId) {
+        admin.deleteQueue(queueName(limitId));
         declared.remove(limitId);
         log.info("limitId={} deleted queue {}", limitId, queueName(limitId));
     }

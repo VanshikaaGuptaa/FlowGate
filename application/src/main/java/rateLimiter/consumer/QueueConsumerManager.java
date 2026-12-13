@@ -56,6 +56,8 @@ public class QueueConsumerManager implements SmartLifecycle {
     private final Set<String> consuming = ConcurrentHashMap.newKeySet();
     /** limitId -> number of consecutive sweeps in which no api_key pointed at it. */
     private final Map<String, Integer> goneSweeps = new HashMap<>();
+    /** Consumer already removed but the queue delete failed: retried on later sweeps. */
+    private final Set<String> pendingDeletes = new java.util.HashSet<>();
     private ScheduledExecutorService scheduler;
     private volatile boolean running;
 
@@ -187,6 +189,13 @@ public class QueueConsumerManager implements SmartLifecycle {
                 }
             }
         }
+        for (String limitId : Set.copyOf(pendingDeletes)) {
+            if (live.contains(limitId)) {
+                pendingDeletes.remove(limitId); // key came back: keep the queue
+            } else {
+                deleteQueue(limitId);
+            }
+        }
         for (String limitId : Set.copyOf(consuming)) {
             if (live.contains(limitId)) {
                 goneSweeps.remove(limitId);
@@ -216,11 +225,28 @@ public class QueueConsumerManager implements SmartLifecycle {
             }
             removeConsumer(limitId);
             if (!missing) {
-                queues.deleteIfEmpty(limitId);
+                deleteQueue(limitId);
             }
             circuitStore.delete(limitId);
         } catch (Exception e) {
             log.warn("limitId={} cleanup failed (will retry): {}", limitId, e.toString());
+        }
+    }
+
+    private void deleteQueue(String limitId) {
+        try {
+            QueueInformation info = queues.info(limitId);
+            if (info != null && info.getMessageCount() > 0) {
+                pendingDeletes.remove(limitId); // got messages after all: never delete those
+                return;
+            }
+            if (info != null) {
+                queues.delete(limitId);
+            }
+            pendingDeletes.remove(limitId);
+        } catch (Exception e) {
+            pendingDeletes.add(limitId);
+            log.warn("limitId={} could not delete queue (will retry): {}", limitId, e.toString());
         }
     }
 
